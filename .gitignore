@@ -1,0 +1,49 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# PyInstaller
+#  Usually these files are created by a PyInstaller script from a 'spec' file
+#  often created by 'pyi-makespec'
+#  the default spec file is created in the same folder as the main script
+#  and the resulting folders are created in the same folder as the spec file
+#  so let's assume that the spec file is moved to a folder passed to '--specpath'
+#  and the folders are moved to a folder passed to '--distpath' and '--workpath'
+*.spec
+
+# Environments
+.env
+.venv
+env/
+venv/
+ENV/
+env.bak
+venv.bak
+
+# Application config
+config.json
+
+# mypy cache
+.mypy_cache/

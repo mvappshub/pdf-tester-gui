@@ -1,0 +1,1249 @@
+// File: gui_app.py
+from __future__ import annotations
+import asyncio
+from pathlib import Path
+from typing import List, Set
+
+import flet as ft
+from dotenv import load_dotenv
+
+# Load environment variables from .env file
+load_dotenv()
+from src.openrouter_client import OpenRouterClient
+from src.pdf_processor import PDFProcessor, PDFInfo
+from src.test_runner import TestRunner, TestResult
+from src.config import config
+
+class GuiApp:
+    # Declare types for UI elements in the class body
+    page: ft.Page
+    client: OpenRouterClient
+    pdf_processor: PDFProcessor
+    test_runner: TestRunner
+    models_list: ft.Column  # Changed from Dropdown to Column for Checkboxes
+    files_list: ft.ListView
+    pick_files_btn: ft.ElevatedButton
+    run_tests_btn: ft.ElevatedButton
+    progress_bar: ft.ProgressBar
+    results_table: ft.DataTable
+    layout: ft.Column
+
+    def __init__(self) -> None:
+        # Initialize clients and state
+        self.client = OpenRouterClient()
+        self.pdf_processor = PDFProcessor()
+        self.test_runner = TestRunner(self.client, self.pdf_processor, config.get_prompt_template())
+
+        self.available_models: List[str] = []
+        self.selected_models: Set[str] = set(config.get_default_models())
+        self.pdf_files: List[Path] = []
+
+    def main(self, page: ft.Page):
+        self.page = page
+        self.page.title = "PDF Content Tester"
+        self.page.vertical_alignment = ft.MainAxisAlignment.START
+        self.page.horizontal_alignment = ft.CrossAxisAlignment.STRETCH
+        self.page.theme = ft.Theme(color_scheme_seed="blue")
+        width, height = config.get_window_size()
+        self.page.window.width = width
+        self.page.window.height = height
+
+        self.build()
+        self.page.add(self.layout)
+        self.page.run_task(self.init_models)
+
+    def notify(self, text: str, *, ok: bool = True) -> None:
+        self.page.open(
+            ft.SnackBar(content=ft.Text(text),
+                        bgcolor=ft.Colors.GREEN_400 if ok else ft.Colors.RED_400)
+        )
+
+    def _open_prompt_settings(self, e):
+        """Open prompt settings dialog."""
+        current_prompt = config.get_prompt_template()
+
+        prompt_field = ft.TextField(
+            label="Prompt šablona",
+            value=current_prompt,
+            multiline=True,
+            min_lines=5,
+            max_lines=10,
+            expand=True,
+            helper_text="Použijte {pdf_text} jako placeholder pro text z PDF"
+        )
+
+        def save_prompt(e):
+            new_prompt = (prompt_field.value or "").strip()
+            if not new_prompt:
+                self.notify("Prompt nemůže být prázdný!", ok=False)
+                return
+            if "{pdf_text}" not in new_prompt:
+                self.notify("Prompt musí obsahovat {pdf_text} placeholder!", ok=False)
+                return
+
+            config.set_prompt_template(new_prompt)
+            self.test_runner.prompt_template = new_prompt
+            self.page.close(dialog)
+            self.notify("Prompt úspěšně uložen!", ok=True)
+
+        def cancel(e):
+            self.page.close(dialog)
+
+        dialog = ft.AlertDialog(
+            modal=True,
+            title=ft.Text("Nastavení promptu"),
+            content=ft.Container(
+                content=prompt_field,
+                width=500,
+                height=300
+            ),
+            actions=[
+                ft.TextButton("Zrušit", on_click=cancel),
+                ft.ElevatedButton("Uložit", on_click=save_prompt),
+            ],
+            actions_alignment=ft.MainAxisAlignment.END,
+        )
+
+        self.page.open(dialog)
+
+    def build(self):
+        # --- File Picker Setup ---
+        file_picker = ft.FilePicker(on_result=self._on_pick_files)
+        self.page.overlay.append(file_picker)
+
+        self.pick_files_btn = ft.ElevatedButton(
+            "Vybrat PDF soubory",
+            icon=ft.Icons.ATTACH_FILE,
+            on_click=lambda _: file_picker.pick_files(allow_multiple=True, allowed_extensions=["pdf"]),
+        )
+
+        # --- UI Components ---
+        self.files_list = ft.ListView(spacing=8, expand=False, height=150)
+        
+        # --- New Checkbox list for models ---
+        self.models_list = ft.Column(scroll=ft.ScrollMode.AUTO, height=250)
+
+        self.progress_bar = ft.ProgressBar(value=0, visible=False)
+        self.run_tests_btn = ft.ElevatedButton(
+            "Spustit testy",
+            icon=ft.Icons.PLAY_ARROW,
+            on_click=lambda _: self.page.run_task(self.run_tests),
+            disabled=True,
+        )
+
+        models_card = ft.Card(
+            content=ft.Container(
+                content=ft.Column([
+                    ft.Row([
+                        ft.Icon(ft.Icons.HUB_OUTLINED),
+                        ft.Text("Modely", weight=ft.FontWeight.BOLD),
+                        ft.ElevatedButton(
+                            "Načíst modely",
+                            icon=ft.Icons.REFRESH,
+                            on_click=lambda _: self.page.run_task(self.init_models),
+                        ),
+                    ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                    ft.Container(
+                        self.models_list,
+                        border=ft.border.all(1, ft.Colors.GREY_300),
+                        border_radius=8,
+                        padding=ft.padding.all(10)
+                    ), # Use Checkbox list
+                ], spacing=12),
+                padding=16,
+                border_radius=12,
+            )
+        )
+
+        self.results_table = ft.DataTable(
+            columns=[
+                ft.DataColumn(ft.Text("Soubor")),
+                ft.DataColumn(ft.Text("Model")),
+                ft.DataColumn(ft.Text("Odpověď")),
+                ft.DataColumn(ft.Text("Tokeny")),
+                ft.DataColumn(ft.Text("Čas (s)")),
+            ],
+            rows=[],
+        )
+
+        # Settings button
+        settings_btn = ft.ElevatedButton(
+            "Nastavení promptu",
+            icon=ft.Icons.SETTINGS,
+            on_click=self._open_prompt_settings,
+        )
+
+        self.layout = ft.Column(
+            [
+                ft.Row([self.pick_files_btn, self.run_tests_btn, settings_btn], alignment=ft.MainAxisAlignment.START, spacing=10),
+                ft.Text("Vybrané soubory:", weight=ft.FontWeight.BOLD),
+                ft.Container(self.files_list, border=ft.border.all(1, ft.Colors.GREY_300), border_radius=8, padding=10),
+                models_card,
+                self.progress_bar,
+                ft.Text("Výsledky:", weight=ft.FontWeight.BOLD),
+                ft.Container(ft.Column([self.results_table], scroll=ft.ScrollMode.AUTO, expand=True), expand=True),
+            ],
+            spacing=15,
+            expand=True,
+        )
+
+    async def init_models(self) -> None:
+        self.notify("Načítám modely z OpenRouter...", ok=True)
+        try:
+            self.available_models = await self.client.list_models_async()
+            self.available_models.sort() # Sort for better UX
+            self.notify("Modely úspěšně načteny.", ok=True)
+        except Exception as e:
+            self.notify(f"Načtení modelů selhalo: {e}", ok=False)
+            return
+
+        self.models_list.controls.clear()
+        for model_name in self.available_models:
+            cb = ft.Checkbox(
+                label=model_name,
+                value=(model_name in self.selected_models),
+                data=model_name, # Store model name in data property
+                on_change=self._on_checkbox_changed
+            )
+            self.models_list.controls.append(cb)
+        self.page.update()
+
+    def _update_run_button_state(self):
+        """Update the run tests button state based on current selections."""
+        self.run_tests_btn.disabled = not self.pdf_files or not self.selected_models
+
+    def _on_checkbox_changed(self, e: ft.ControlEvent):
+        model_name = e.control.data
+        if e.control.value:
+            self.selected_models.add(model_name)
+        else:
+            self.selected_models.discard(model_name)
+
+        self._update_run_button_state()
+        self.page.update()
+
+    def _on_pick_files(self, e: ft.FilePickerResultEvent):
+        if not e.files:
+            return
+        self.pdf_files = [Path(f.path) for f in e.files]
+        if self.files_list.controls is not None:
+            self.files_list.controls.clear()
+        has_errors = False
+        for p in self.pdf_files:
+            try:
+                info: PDFInfo = self.pdf_processor.get_pdf_info(p)
+                self.files_list.controls.append(
+                    ft.Text(f"{p.name} ({info.pages} str., {info.size_mb:.2f} MB)")
+                )
+            except Exception as ex:
+                has_errors = True
+                self.files_list.controls.append(
+                    ft.Text(f"Chyba při čtení {p.name}: {ex}", color=ft.Colors.RED)
+                )
+        self._update_run_button_state()
+        self.page.update()
+        if has_errors:
+            self.notify(f"Vybráno {len(self.pdf_files)} souborů, některé s chybami.", ok=False)
+        else:
+            self.notify(f"Vybráno {len(self.pdf_files)} souborů.", ok=True)
+
+    async def run_tests(self):
+        if not self.pdf_files or not self.selected_models:
+            self.notify("Nejprve vyberte soubory a modely.", ok=False)
+            return
+
+
+
+        self.run_tests_btn.disabled = True
+        self.progress_bar.visible = True
+        if self.results_table.rows is not None:
+            self.results_table.rows.clear()
+        self.page.update()
+
+        total_tests = len(self.pdf_files) * len(self.selected_models)
+        completed_tests = 0
+
+        async def on_result_callback(result: TestResult):
+            nonlocal completed_tests
+
+
+
+            if self.results_table.rows is not None:
+                # Show error in response column if failed
+                response_text = result.response or (f"ERROR: {result.error}" if result.error else "N/A")
+                response_color = ft.Colors.RED if not result.success else None
+
+                self.results_table.rows.append(
+                    ft.DataRow(cells=[
+                        ft.DataCell(ft.Text(result.file_path.name)),
+                        ft.DataCell(ft.Text(result.model)),
+                        ft.DataCell(ft.Text(response_text, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS, color=response_color)),
+                        ft.DataCell(ft.Text(str(result.tokens_used))),
+                        ft.DataCell(ft.Text(f"{result.response_time:.2f}")),
+                    ])
+                )
+            completed_tests += 1
+            self.progress_bar.value = completed_tests / total_tests
+            self.page.update()
+
+        await self.test_runner.run_tests_on_files(
+            self.pdf_files,
+            list(self.selected_models),
+            on_result_callback
+        )
+
+        self.progress_bar.visible = False
+        self.run_tests_btn.disabled = False
+        self.page.update()
+        self.notify("Testy dokončeny!", ok=True)
+
+if __name__ == "__main__":
+    ft.app(target=GuiApp().main)
+
+// File: requirements.txt
+flet[all]>=0.20.0
+httpx>=0.27.0
+python-dotenv>=0.19.0
+pandas>=2.0.0
+PyPDF2>=3.0.0
+Pillow>=9.0.0
+pytest>=7.0.0
+pytest-asyncio>=0.21.0
+
+
+
+// File: src\openrouter_client.py
+# src/openrouter_client.py
+import os
+import time
+import httpx
+from typing import List, Optional, Dict, Any
+from dotenv import load_dotenv
+
+# Load environment variables
+load_dotenv()
+
+class OpenRouterClient:
+    def __init__(self, api_key: Optional[str] = None) -> None:
+        self.api_key = api_key or os.getenv("OPENROUTER_API_KEY")
+        self.api_url = "https://openrouter.ai/api/v1"
+
+    async def list_models_async(self) -> List[str]:
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        async with httpx.AsyncClient(timeout=30) as client:
+            r = await client.get(f"{self.api_url}/models", headers=headers)
+            r.raise_for_status()
+            data = r.json()
+        return [m["id"] for m in data.get("data", [])]
+
+    async def get_completion(self, model: str, prompt: str) -> Dict[str, Any]:
+        start_time = time.time()
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json"
+        }
+        json_data = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": "You are a helpful assistant."},
+                {"role": "user", "content": prompt}
+            ]
+        }
+        try:
+            async with httpx.AsyncClient(timeout=60) as client:
+                response = await client.post(f"{self.api_url}/chat/completions", headers=headers, json=json_data)
+                response.raise_for_status()
+                data = response.json()
+
+            content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+            tokens_used = data.get("usage", {}).get("total_tokens", 0)
+
+            return {
+                "success": True,
+                "content": content,
+                "tokens_used": tokens_used,
+                "response_time": time.time() - start_time,
+            }
+        except httpx.HTTPStatusError as e:
+            error_text = ""
+            try:
+                error_text = e.response.text
+                # Try to parse JSON error response
+                try:
+                    error_data = e.response.json()
+                    if "error" in error_data:
+                        error_obj = error_data["error"]
+                        if isinstance(error_obj, dict):
+                            error_text = error_obj.get("message", str(error_obj))
+                        elif isinstance(error_obj, str):
+                            error_text = error_obj
+                        else:
+                            error_text = str(error_obj)
+                except:
+                    pass  # Keep original text if JSON parsing fails
+            except:
+                error_text = "Unable to read response"
+
+
+
+            return {
+                "success": False,
+                "error": f"HTTP {e.response.status_code}: {error_text}",
+                "response_time": time.time() - start_time,
+                "tokens_used": 0
+            }
+        except httpx.TimeoutException as e:
+            return {
+                "success": False,
+                "error": f"Request timeout: {str(e)}",
+                "response_time": time.time() - start_time,
+                "tokens_used": 0
+            }
+        except Exception as e:
+            return {
+                "success": False,
+                "error": f"Unexpected error: {str(e)}",
+                "response_time": time.time() - start_time,
+                "tokens_used": 0
+            }
+
+
+// File: src\pdf_processor.py
+# src/pdf_processor.py
+from __future__ import annotations
+from dataclasses import dataclass
+from pathlib import Path
+import os
+
+import PyPDF2
+
+@dataclass
+class PDFInfo:
+    pages: int
+    size_mb: float
+
+class PDFProcessor:
+    def get_pdf_info(self, file_path: Path) -> PDFInfo:
+        """Gets page count and file size for a PDF."""
+        if not file_path.exists():
+            raise FileNotFoundError(f"File not found: {file_path}")
+
+        size_mb = os.path.getsize(file_path) / (1024 * 1024)
+
+        try:
+            with open(file_path, "rb") as f:
+                reader = PyPDF2.PdfReader(f)
+                pages = len(reader.pages)
+            return PDFInfo(pages=pages, size_mb=size_mb)
+        except Exception as e:
+            # Don't mask errors - let caller handle corrupted PDFs
+            raise ValueError(f"Failed to read PDF {file_path.name}: {e}") from e
+
+    def extract_text(self, file_path: Path, max_pages: int = 5) -> str:
+        """Extracts text from the first few pages of a PDF."""
+        if not file_path.exists():
+            raise FileNotFoundError(f"File not found: {file_path}")
+
+        text = ""
+        try:
+            with open(file_path, "rb") as f:
+                reader = PyPDF2.PdfReader(f)
+                num_pages_to_read = min(len(reader.pages), max_pages)
+                for i in range(num_pages_to_read):
+                    page = reader.pages[i]
+                    text += page.extract_text() or ""
+                    text += "\n\n--- Page Break ---\n\n"
+            return text
+        except Exception as e:
+            # Don't mask errors - let caller handle extraction failures
+            raise ValueError(f"Failed to extract text from PDF {file_path.name}: {e}") from e
+
+// File: src\test_runner.py
+# src/test_runner.py
+from __future__ import annotations
+import asyncio
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import List, Callable, Awaitable
+
+from src.openrouter_client import OpenRouterClient
+from src.pdf_processor import PDFProcessor
+
+# Configuration constants
+MAX_PROMPT_LENGTH = 4000  # Maximum characters to include in prompt
+DEFAULT_PROMPT_TEMPLATE = "Summarize the following text extracted from a PDF document in 3-5 bullet points:\n\n---\n{pdf_text}\n---"
+
+@dataclass
+class TestResult:
+    file_path: Path
+    model: str
+    success: bool
+    response: str | None = None
+    tokens_used: int = 0
+    response_time: float = 0.0
+    error: str | None = None
+
+class TestRunner:
+    def __init__(self, client: OpenRouterClient, pdf_processor: PDFProcessor, prompt_template: str | None = None):
+        self.client = client
+        self.pdf_processor = pdf_processor
+        self.prompt_template = prompt_template or DEFAULT_PROMPT_TEMPLATE
+
+    async def run_tests_on_files(
+        self,
+        file_paths: List[Path],
+        models: List[str],
+        on_result_callback: Callable[[TestResult], Awaitable[None]],
+    ):
+        """Runs tests concurrently for all file/model combinations."""
+        tasks = []
+        for file_path in file_paths:
+            for model in models:
+                task = self._run_single_test(file_path, model, on_result_callback)
+                tasks.append(task)
+        await asyncio.gather(*tasks)
+
+    async def _run_single_test(
+        self,
+        file_path: Path,
+        model: str,
+        on_result_callback: Callable[[TestResult], Awaitable[None]],
+    ):
+        """Performs a single test and invokes the callback with the result."""
+        try:
+            # 1. Extract text from PDF
+            pdf_text = self.pdf_processor.extract_text(file_path)
+            if not pdf_text.strip():
+                raise ValueError(f"No text content extracted from {file_path.name}")
+
+            # 2. Create a prompt using template
+            truncated_text = pdf_text[:MAX_PROMPT_LENGTH]
+            prompt = self.prompt_template.format(pdf_text=truncated_text)
+            # 3. Call the model
+            result_dict = await self.client.get_completion(model, prompt)
+
+            # 4. Create and send result
+            if result_dict.get("success"):
+                result = TestResult(
+                    file_path=file_path,
+                    model=model,
+                    success=True,
+                    response=result_dict.get("content"),
+                    tokens_used=result_dict.get("tokens_used", 0),
+                    response_time=result_dict.get("response_time", 0.0),
+                )
+            else:
+                raise RuntimeError(result_dict.get("error", "Unknown API error"))
+
+        except Exception as e:
+            result = TestResult(
+                file_path=file_path,
+                model=model,
+                success=False,
+                error=str(e),
+            )
+        
+        await on_result_callback(result)
+
+// File: tests\test_pdf_processor.py
+import pytest
+from pathlib import Path
+import tempfile
+import os
+from unittest.mock import patch, mock_open, Mock
+
+from src.pdf_processor import PDFProcessor, PDFInfo
+
+
+class TestPDFProcessor:
+    def setup_method(self):
+        self.processor = PDFProcessor()
+
+    def test_get_pdf_info_file_not_found(self):
+        """Test get_pdf_info with non-existent file"""
+        non_existent_path = Path("non_existent_file.pdf")
+        
+        with pytest.raises(FileNotFoundError, match="File not found"):
+            self.processor.get_pdf_info(non_existent_path)
+
+    def test_get_pdf_info_valid_file(self):
+        """Test get_pdf_info with valid PDF file"""
+        # Create temporary file to simulate PDF
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp_file:
+            tmp_file.write(b"fake pdf content for size test")
+            tmp_path = Path(tmp_file.name)
+        
+        try:
+            # Mock PyPDF2.PdfReader to simulate valid PDF with 3 pages
+            with patch('src.pdf_processor.PyPDF2.PdfReader') as mock_reader:
+                mock_reader.return_value.pages = [None, None, None]  # 3 pages
+                
+                result = self.processor.get_pdf_info(tmp_path)
+                
+                assert isinstance(result, PDFInfo)
+                assert result.pages == 3
+                assert result.size_mb > 0  # Should have some size
+        finally:
+            os.unlink(tmp_path)
+
+    def test_get_pdf_info_corrupted_pdf(self):
+        """Test get_pdf_info with corrupted PDF that PyPDF2 can't read"""
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp_file:
+            tmp_file.write(b"not a real pdf content")
+            tmp_path = Path(tmp_file.name)
+
+        try:
+            # Mock PyPDF2.PdfReader to raise exception (corrupted PDF)
+            with patch('src.pdf_processor.PyPDF2.PdfReader', side_effect=Exception("Corrupted PDF")):
+                # Should raise ValueError, not return PDFInfo with 0 pages
+                with pytest.raises(ValueError, match="Failed to read PDF"):
+                    self.processor.get_pdf_info(tmp_path)
+        finally:
+            os.unlink(tmp_path)
+
+    def test_extract_text_file_not_found(self):
+        """Test extract_text with non-existent file"""
+        non_existent_path = Path("non_existent_file.pdf")
+        
+        with pytest.raises(FileNotFoundError, match="File not found"):
+            self.processor.extract_text(non_existent_path)
+
+    def test_extract_text_valid_pdf(self):
+        """Test extract_text with valid PDF"""
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+
+        try:
+            # Mock PyPDF2.PdfReader and pages
+            with patch('src.pdf_processor.PyPDF2.PdfReader') as mock_reader:
+                # Create mock pages with extract_text method
+                mock_page1 = Mock()
+                mock_page1.extract_text.return_value = 'Page 1 content'
+                mock_page2 = Mock()
+                mock_page2.extract_text.return_value = 'Page 2 content'
+                mock_reader.return_value.pages = [mock_page1, mock_page2]
+
+                result = self.processor.extract_text(tmp_path, max_pages=2)
+
+                assert "Page 1 content" in result
+                assert "Page 2 content" in result
+                assert "--- Page Break ---" in result
+        finally:
+            os.unlink(tmp_path)
+
+    def test_extract_text_max_pages_limit(self):
+        """Test extract_text respects max_pages parameter"""
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+
+        try:
+            # Mock PDF with 5 pages, but limit to 2
+            with patch('src.pdf_processor.PyPDF2.PdfReader') as mock_reader:
+                mock_pages = []
+                for i in range(5):
+                    page = Mock()
+                    page.extract_text.return_value = f'Page {i+1} content'
+                    mock_pages.append(page)
+                mock_reader.return_value.pages = mock_pages
+
+                result = self.processor.extract_text(tmp_path, max_pages=2)
+
+                assert "Page 1 content" in result
+                assert "Page 2 content" in result
+                assert "Page 3 content" not in result  # Should not include page 3+
+        finally:
+            os.unlink(tmp_path)
+
+    def test_extract_text_empty_pages(self):
+        """Test extract_text with pages that return empty/None text"""
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+
+        try:
+            with patch('src.pdf_processor.PyPDF2.PdfReader') as mock_reader:
+                # Mock page that returns None (empty extraction)
+                mock_page = Mock()
+                mock_page.extract_text.return_value = None
+                mock_reader.return_value.pages = [mock_page]
+
+                result = self.processor.extract_text(tmp_path, max_pages=1)
+
+                assert "--- Page Break ---" in result  # Should still have page break
+                assert len(result.strip()) > 0  # Should not be completely empty
+        finally:
+            os.unlink(tmp_path)
+
+    def test_extract_text_exception_handling(self):
+        """Test extract_text handles PyPDF2 exceptions by raising ValueError"""
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+
+        try:
+            # Mock PyPDF2.PdfReader to raise exception
+            with patch('src.pdf_processor.PyPDF2.PdfReader', side_effect=Exception("PDF read error")):
+                # Should raise ValueError, not return error string
+                with pytest.raises(ValueError, match="Failed to extract text from PDF"):
+                    self.processor.extract_text(tmp_path)
+        finally:
+            os.unlink(tmp_path)
+
+
+// File: tests\test_test_runner.py
+import pytest
+import asyncio
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
+from dataclasses import dataclass
+
+from src.test_runner import TestRunner, TestResult
+from src.openrouter_client import OpenRouterClient
+from src.pdf_processor import PDFProcessor
+
+
+class TestTestRunner:
+    def setup_method(self):
+        self.mock_client = Mock(spec=OpenRouterClient)
+        self.mock_pdf_processor = Mock(spec=PDFProcessor)
+        self.test_runner = TestRunner(self.mock_client, self.mock_pdf_processor)
+
+    @pytest.mark.asyncio
+    async def test_run_single_test_success(self):
+        """Test successful single test execution"""
+        # Setup mocks
+        test_file = Path("test.pdf")
+        test_model = "test-model"
+        
+        # Mock PDF processor to return valid text
+        self.mock_pdf_processor.extract_text.return_value = "Sample PDF text content"
+        
+        # Mock OpenRouter client to return successful response
+        self.mock_client.get_completion = AsyncMock(return_value={
+            "success": True,
+            "content": "This is a test summary",
+            "tokens_used": 150,
+            "response_time": 2.5
+        })
+        
+        # Mock callback
+        callback_results = []
+        async def mock_callback(result: TestResult):
+            callback_results.append(result)
+        
+        # Execute test
+        await self.test_runner._run_single_test(test_file, test_model, mock_callback)
+        
+        # Verify results
+        assert len(callback_results) == 1
+        result = callback_results[0]
+        
+        assert result.file_path == test_file
+        assert result.model == test_model
+        assert result.success is True
+        assert result.response == "This is a test summary"
+        assert result.tokens_used == 150
+        assert result.response_time == 2.5
+        assert result.error is None
+
+    @pytest.mark.asyncio
+    async def test_run_single_test_pdf_extraction_failure(self):
+        """Test handling of PDF text extraction failure"""
+        test_file = Path("test.pdf")
+        test_model = "test-model"
+
+        # Mock PDF processor to return empty text
+        self.mock_pdf_processor.extract_text.return_value = ""
+
+        callback_results = []
+        async def mock_callback(result: TestResult):
+            callback_results.append(result)
+
+        # Execute test
+        await self.test_runner._run_single_test(test_file, test_model, mock_callback)
+
+        # Verify error handling
+        assert len(callback_results) == 1
+        result = callback_results[0]
+
+        assert result.file_path == test_file
+        assert result.model == test_model
+        assert result.success is False
+        assert result.response is None
+        assert result.error is not None
+        assert "No text content extracted" in result.error
+
+    @pytest.mark.asyncio
+    async def test_run_single_test_pdf_extraction_exception(self):
+        """Test handling when PDF extraction raises exception"""
+        test_file = Path("test.pdf")
+        test_model = "test-model"
+
+        # Mock PDF processor to raise ValueError (new behavior)
+        self.mock_pdf_processor.extract_text.side_effect = ValueError("Failed to extract text from PDF: corrupted file")
+
+        callback_results = []
+        async def mock_callback(result: TestResult):
+            callback_results.append(result)
+
+        # Execute test
+        await self.test_runner._run_single_test(test_file, test_model, mock_callback)
+
+        # Verify error handling
+        assert len(callback_results) == 1
+        result = callback_results[0]
+
+        assert result.success is False
+        assert "Failed to extract text from PDF" in result.error
+
+    @pytest.mark.asyncio
+    async def test_run_single_test_api_failure(self):
+        """Test handling of OpenRouter API failure"""
+        test_file = Path("test.pdf")
+        test_model = "test-model"
+        
+        # Mock PDF processor to return valid text
+        self.mock_pdf_processor.extract_text.return_value = "Valid PDF content"
+        
+        # Mock OpenRouter client to return API error
+        self.mock_client.get_completion = AsyncMock(return_value={
+            "success": False,
+            "error": "HTTP error: 401 Unauthorized"
+        })
+        
+        callback_results = []
+        async def mock_callback(result: TestResult):
+            callback_results.append(result)
+        
+        # Execute test
+        await self.test_runner._run_single_test(test_file, test_model, mock_callback)
+        
+        # Verify error handling
+        assert len(callback_results) == 1
+        result = callback_results[0]
+        
+        assert result.file_path == test_file
+        assert result.model == test_model
+        assert result.success is False
+        assert result.response is None
+        assert result.error is not None
+        assert "HTTP error: 401 Unauthorized" in result.error
+
+    @pytest.mark.asyncio
+    async def test_run_single_test_exception_handling(self):
+        """Test handling of unexpected exceptions"""
+        test_file = Path("test.pdf")
+        test_model = "test-model"
+        
+        # Mock PDF processor to raise exception
+        self.mock_pdf_processor.extract_text.side_effect = Exception("Unexpected error")
+        
+        callback_results = []
+        async def mock_callback(result: TestResult):
+            callback_results.append(result)
+        
+        # Execute test
+        await self.test_runner._run_single_test(test_file, test_model, mock_callback)
+        
+        # Verify error handling
+        assert len(callback_results) == 1
+        result = callback_results[0]
+        
+        assert result.success is False
+        assert result.error == "Unexpected error"
+
+    @pytest.mark.asyncio
+    async def test_run_tests_on_files_multiple_combinations(self):
+        """Test running tests on multiple file/model combinations"""
+        test_files = [Path("file1.pdf"), Path("file2.pdf")]
+        test_models = ["model1", "model2"]
+        
+        # Mock PDF processor
+        self.mock_pdf_processor.extract_text.return_value = "Sample content"
+        
+        # Mock OpenRouter client
+        self.mock_client.get_completion = AsyncMock(return_value={
+            "success": True,
+            "content": "Summary",
+            "tokens_used": 100,
+            "response_time": 1.0
+        })
+        
+        callback_results = []
+        async def mock_callback(result: TestResult):
+            callback_results.append(result)
+        
+        # Execute tests
+        await self.test_runner.run_tests_on_files(test_files, test_models, mock_callback)
+        
+        # Verify all combinations were tested
+        assert len(callback_results) == 4  # 2 files × 2 models
+        
+        # Check that all file/model combinations are present
+        combinations = [(r.file_path, r.model) for r in callback_results]
+        expected_combinations = [
+            (Path("file1.pdf"), "model1"),
+            (Path("file1.pdf"), "model2"),
+            (Path("file2.pdf"), "model1"),
+            (Path("file2.pdf"), "model2")
+        ]
+        
+        for expected in expected_combinations:
+            assert expected in combinations
+
+    @pytest.mark.asyncio
+    async def test_prompt_construction_and_truncation(self):
+        """Test that prompt is constructed correctly and text is truncated"""
+        test_file = Path("test.pdf")
+        test_model = "test-model"
+        
+        # Create long text that should be truncated
+        long_text = "A" * 5000  # Longer than 4000 char limit
+        self.mock_pdf_processor.extract_text.return_value = long_text
+        
+        # Capture the prompt sent to API
+        captured_prompts = []
+        async def capture_completion(model, prompt):
+            captured_prompts.append(prompt)
+            return {
+                "success": True,
+                "content": "Summary",
+                "tokens_used": 100,
+                "response_time": 1.0
+            }
+        
+        self.mock_client.get_completion = capture_completion
+        
+        callback_results = []
+        async def mock_callback(result: TestResult):
+            callback_results.append(result)
+        
+        # Execute test
+        await self.test_runner._run_single_test(test_file, test_model, mock_callback)
+        
+        # Verify prompt construction and truncation
+        assert len(captured_prompts) == 1
+        prompt = captured_prompts[0]
+
+        assert "Summarize the following text" in prompt
+        assert "3-5 bullet points" in prompt
+        # Verify truncation - prompt should not contain all 5000 A's
+        assert prompt.count("A") < 5000
+        # Should be truncated to MAX_PROMPT_LENGTH (4000) chars
+        from src.test_runner import MAX_PROMPT_LENGTH
+        assert prompt.count("A") <= MAX_PROMPT_LENGTH
+
+    @pytest.mark.asyncio
+    async def test_custom_prompt_template(self):
+        """Test that custom prompt template is used correctly"""
+        test_file = Path("test.pdf")
+        test_model = "test-model"
+
+        # Create test runner with custom prompt template
+        custom_template = "Please analyze this document: {pdf_text}"
+        custom_runner = TestRunner(self.mock_client, self.mock_pdf_processor, custom_template)
+
+        # Mock PDF processor to return test text
+        test_text = "Sample PDF content"
+        self.mock_pdf_processor.extract_text.return_value = test_text
+
+        # Capture the prompt sent to API
+        captured_prompts = []
+        async def capture_completion(model, prompt):
+            captured_prompts.append(prompt)
+            return {
+                "success": True,
+                "content": "Analysis result",
+                "tokens_used": 50,
+                "response_time": 1.0
+            }
+
+        self.mock_client.get_completion = capture_completion
+
+        callback_results = []
+        async def mock_callback(result: TestResult):
+            callback_results.append(result)
+
+        # Execute test
+        await custom_runner._run_single_test(test_file, test_model, mock_callback)
+
+        # Verify custom template was used
+        assert len(captured_prompts) == 1
+        prompt = captured_prompts[0]
+        assert prompt == "Please analyze this document: Sample PDF content"
+        assert "Summarize the following text" not in prompt  # Default template not used
+
+
+// File: tests\__init__.py
+# Tests package
+
+
+// File: tests\__pycache__\test_pdf_processor.cpython-313-pytest-8.4.1.pyc
+�
+    ���hl  �                   �z   � S SK rS SKJs  Jr  S SKrS SKJr  S SK	r	S SK
+r
+S SKJrJrJr  S SKJrJr   " S S5      rg)�    N)�Path)�patch�	mock_open�Mock)�PDFProcessor�PDFInfoc                   �J   � \ rS rSrS rS rS rS rS rS r	S r
+S	 rS
+ rSrg)�TestPDFProcessor�
+   c                 �"   � [        5       U l        g )N)r   �	processor)�selfs    �AC:\Users\marti\Desktop\pdf_tester_gui\tests\test_pdf_processor.py�setup_method�TestPDFProcessor.setup_method   s   � �%����    c                 �   � [        S5      n[        R                  " [        SS9   U R                  R                  U5        SSS5        g! , (       d  f       g= f)z(Test get_pdf_info with non-existent file�non_existent_file.pdf�File not found��matchN)r   �pytest�raises�FileNotFoundErrorr   �get_pdf_info�r   �non_existent_paths     r   � test_get_pdf_info_file_not_found�1TestPDFProcessor.test_get_pdf_info_file_not_found   �>   � � �!8�9���]�]�,�4D�E��N�N�'�'�(9�:� F�E�E��   �A
+�
+
+Ac                 �  � [         R                  " SSS9 nUR                  S5        [        UR                  5      nSSS5         [        S5       n/ SQUR                  l        U R                  R                  W5      n[        U[        5      oU(       Gd+  SS	[        R                  " 5       ;   d  [        R                  " [        5      (       a  [        R                   " [        5      OS	S
+[        R                  " 5       ;   d  [        R                  " U5      (       a  [        R                   " U5      OS
+S[        R                  " 5       ;   d  [        R                  " [        5      (       a  [        R                   " [        5      OS[        R                   " U5      S.-  n[#        [        R$                  " U5      5      eSnUR                  nSo�U:H  oU(       d�  [        R&                  " SU4SXx45      S
+[        R                  " 5       ;   d  [        R                  " U5      (       a  [        R                   " U5      OS
+[        R                   " U5      [        R                   " U5      S.-  n	SSU	0-  n
+[#        [        R$                  " U
+5      5      eS=n=pXUR(                  nSo�U:�  oU(       d�  [        R&                  " SU4SXx45      S
+[        R                  " 5       ;   d  [        R                  " U5      (       a  [        R                   " U5      OS
+[        R                   " U5      [        R                   " U5      S.-  n	SSU	0-  n
+[#        [        R$                  " U
+5      5      eS=n=pXSSS5        [*        R,                  " W5        g! , (       d  f       GN[= f! , (       d  f       N7= f! [*        R,                  " W5        f = f)z%Test get_pdf_info with valid PDF file�.pdfF��suffix�deletes   fake pdf content for size testN�"src.pdf_processor.PyPDF2.PdfReader)NNNz5assert %(py4)s
+{%(py4)s = %(py0)s(%(py1)s, %(py2)s)
+}�
+isinstance�resultr   )�py0�py1�py2�py4�   )�==)z-%(py2)s
+{%(py2)s = %(py0)s.pages
+} == %(py5)s)r*   r,   �py5zassert %(py7)s�py7r   ��>)z.%(py2)s
+{%(py2)s = %(py0)s.size_mb
+} > %(py5)s)�tempfile�NamedTemporaryFile�writer   �namer   �return_value�pagesr   r   r(   r   �@py_builtins�locals�
+@pytest_ar�_should_repr_global_name�	_saferepr�AssertionError�_format_explanation�_call_reprcompare�size_mb�os�unlink)r   �tmp_file�tmp_path�mock_readerr)   �@py_assert3�@py_format5�@py_assert1�@py_assert4�@py_format6�@py_format8s              r   �test_get_pdf_info_valid_file�-TestPDFProcessor.test_get_pdf_info_valid_file   s  � � �(�(��u�E���N�N�<�=��H�M�M�*�H� F�	 ��;�<��1C��(�(�.����4�4�X�>��!�&�'�2�2�2�2�2�2�2�2�2�z�2�2�2�2�z�2�2�2�2�2�2�&�2�2�2�2�&�2�2�2�2�2�2�'�2�2�2�2�'�2�2�2�2�2�2�2�2�2�2��|�|�(�q�(�q�(�(�(�(�(�|�(�(�(�(�(�(�v�(�(�(�(�v�(�(�(�|�(�(�(�q�(�(�(�(�(�(�(��~�~�)��)��)�)�)�)�)�~�)�)�)�)�)�)�v�)�)�)�)�v�)�)�)�~�)�)�)��)�)�)�)�)�)�)� =� �I�I�h�� F�E�� =�<�� �I�I�h��s0   �'N�N4 �L!N#�2N4 �
+N �#
+N1�-N4 �4Oc                 �  � [         R                  " SSS9 nUR                  S5        [        UR                  5      nSSS5         [        S[        S5      S9   [        R                  " [        S	S
+9   U R                  R                  W5        SSS5        SSS5        [        R                  " W5        g! , (       d  f       N= f! , (       d  f       N>= f! , (       d  f       NG= f! [        R                  " W5        f = f)z;Test get_pdf_info with corrupted PDF that PyPDF2 can't readr#   Fr$   s   not a real pdf contentNr'   zCorrupted PDF��side_effectzFailed to read PDFr   )r4   r5   r6   r   r7   r   �	Exceptionr   r   �
+ValueErrorr   r   rC   rD   �r   rE   rF   s      r   �test_get_pdf_info_corrupted_pdf�0TestPDFProcessor.test_get_pdf_info_corrupted_pdf)   s�   � ��(�(��u�E���N�N�4�5��H�M�M�*�H� F�	 ��;��Sb�Ic�d��]�]�:�5I�J��N�N�/�/��9� K� e�
+ �I�I�h�� F�E�� K�J�� e�d��
+ �I�I�h��sG   �'B6�C) �C�3C�C�C) �6
+C�
+C	�C�
+C&�"C) �)Dc                 �   � [        S5      n[        R                  " [        SS9   U R                  R                  U5        SSS5        g! , (       d  f       g= f)z(Test extract_text with non-existent filer   r   r   N)r   r   r   r   r   �extract_textr   s     r   � test_extract_text_file_not_found�1TestPDFProcessor.test_extract_text_file_not_found8   r    r!   c                 �8  � [         R                  " SSS9 n[        UR                  5      nSSS5         [	        S5       n[        5       nSUR                  l        [        5       nSUR                  l        XE/UR                  l        U R                  R                  WSS	9nSowU;   o�(       d�  [        R                  " S
+U4SXv45      [        R                  " U5      S[        R                  " 5       ;   d  [        R                  " U5      (       a  [        R                  " U5      OSS.-  n	SSU	0-  n
+[!        [        R"                  " U
+5      5      eS=pxSowU;   o�(       d�  [        R                  " S
+U4SXv45      [        R                  " U5      S[        R                  " 5       ;   d  [        R                  " U5      (       a  [        R                  " U5      OSS.-  n	SSU	0-  n
+[!        [        R"                  " U
+5      5      eS=pxSowU;   o�(       d�  [        R                  " S
+U4SXv45      [        R                  " U5      S[        R                  " 5       ;   d  [        R                  " U5      (       a  [        R                  " U5      OSS.-  n	SSU	0-  n
+[!        [        R"                  " U
+5      5      eS=pxSSS5        [$        R&                  " W5        g! , (       d  f       GN�= f! , (       d  f       N7= f! [$        R&                  " W5        f = f)z Test extract_text with valid PDFr#   Fr$   Nr'   �Page 1 content�Page 2 content�   ��	max_pages��in�z%(py1)s in %(py3)sr)   �r+   �py3�assert %(py5)sr0   �--- Page Break ---)r4   r5   r   r7   r   r   rY   r8   r9   r   r<   rA   r>   r:   r;   r=   r?   r@   rC   rD   )r   rE   rF   rG   �
+mock_page1�
+mock_page2r)   �@py_assert0�@py_assert2�@py_format4rL   s              r   �test_extract_text_valid_pdf�,TestPDFProcessor.test_extract_text_valid_pdf?   s�  � ��(�(��u�E���H�M�M�*�H� F�	 ��;�<��!�V�
+�7G�
+�'�'�4�!�V�
+�7G�
+�'�'�4�2<�1I��(�(�.����4�4�X��4�K��'�1�6�1�1�1�1�1�'�1�1�1�'�1�1�1�1�1�1�6�1�1�1�1�6�1�1�1�1�1�1�1�'�1�6�1�1�1�1�1�'�1�1�1�'�1�1�1�1�1�1�6�1�1�1�1�6�1�1�1�1�1�1�1�+�5�v�5�5�5�5�5�+�5�5�5�+�5�5�5�5�5�5�v�5�5�5�5�v�5�5�5�5�5�5�5� =� �I�I�h��' F�E��
+ =�<�� �I�I�h��s/   �K�L � I?K0�?L �
+K-�0
+K>�:L �Lc                 �V  � [         R                  " SSS9 n[        UR                  5      nSSS5         [	        S5       n/ n[        S5       H6  n[        5       nSUS-    S	3UR                  l        UR                  U5        M8     XCR                  l
+        U R                  R                  WS
+S9nSo�U;   o�(       d�  [        R                  " SU	4SX�45      [        R                  " U5      S[        R                   " 5       ;   d  [        R"                  " U5      (       a  [        R                  " U5      OSS.-  n
+SSU
+0-  n[%        [        R&                  " U5      5      eS=p�So�U;   o�(       d�  [        R                  " SU	4SX�45      [        R                  " U5      S[        R                   " 5       ;   d  [        R"                  " U5      (       a  [        R                  " U5      OSS.-  n
+SSU
+0-  n[%        [        R&                  " U5      5      eS=p�So�U;  o�(       d�  [        R                  " SU	4SX�45      [        R                  " U5      S[        R                   " 5       ;   d  [        R"                  " U5      (       a  [        R                  " U5      OSS.-  n
+SSU
+0-  n[%        [        R&                  " U5      5      eS=p�SSS5        [(        R*                  " W5        g! , (       d  f       GN�= f! , (       d  f       N7= f! [(        R*                  " W5        f = f)z.Test extract_text respects max_pages parameterr#   Fr$   Nr'   �   zPage �   z contentr_   r`   r]   rb   rd   r)   re   rg   r0   r^   zPage 3 content)�not in)z%(py1)s not in %(py3)s)r4   r5   r   r7   r   �ranger   rY   r8   �appendr9   r   r<   rA   r>   r:   r;   r=   r?   r@   rC   rD   )r   rE   rF   rG   �
+mock_pages�i�pager)   rk   rl   rm   rL   s               r   �!test_extract_text_max_pages_limit�2TestPDFProcessor.test_extract_text_max_pages_limitV   s�  � ��(�(��u�E���H�M�M�*�H� F�	 ��;�<���
+��q��A��6�D�7<�Q�q�S�E��5J�D�%�%�2��%�%�d�+� "� 2<�(�(�.����4�4�X��4�K��'�1�6�1�1�1�1�1�'�1�1�1�'�1�1�1�1�1�1�6�1�1�1�1�6�1�1�1�1�1�1�1�'�1�6�1�1�1�1�1�'�1�1�1�'�1�1�1�1�1�1�6�1�1�1�1�6�1�1�1�1�1�1�1�'�5�v�5�5�5�5�5�'�5�5�5�'�5�5�5�5�5�5�v�5�5�5�5�v�5�5�5�5�5�5�5� =� �I�I�h��' F�E��
+ =�<�� �I�I�h��s/   �K-�L � JK?�L �-
+K<�?
+L�	L �L(c           
+      �  � [         R                  " SSS9 n[        UR                  5      nSSS5         [	        S5       n[        5       nSUR                  l        U/UR                  l        U R                  R                  WSS9nSofU;   ow(       d�  [        R                  " S	U4S
+Xe45      [        R                  " U5      S[        R                  " 5       ;   d  [        R                  " U5      (       a  [        R                  " U5      OSS.-  nSSU0-  n	[!        [        R"                  " U	5      5      eS=pgUR$                  ow" 5       n
+['        U
+5      nSo�U:�  o�(       Gd7  [        R                  " SU4SX�45      S[        R                  " 5       ;   d  [        R                  " [&        5      (       a  [        R                  " [&        5      OSS[        R                  " 5       ;   d  [        R                  " U5      (       a  [        R                  " U5      OS[        R                  " U5      [        R                  " U
+5      [        R                  " U5      [        R                  " U5      S.-  nSSU0-  n[!        [        R"                  " U5      5      eS=n=n
+=n=p�SSS5        [(        R*                  " W5        g! , (       d  f       GN�= f! , (       d  f       N7= f! [(        R*                  " W5        f = f)z8Test extract_text with pages that return empty/None textr#   Fr$   Nr'   rr   r`   rh   rb   rd   r)   re   rg   r0   r   r2   )zb%(py7)s
+{%(py7)s = %(py0)s(%(py5)s
+{%(py5)s = %(py3)s
+{%(py3)s = %(py1)s.strip
+}()
+})
+} > %(py10)s�len)r*   r+   rf   r0   r1   �py10zassert %(py12)s�py12)r4   r5   r   r7   r   r   rY   r8   r9   r   r<   rA   r>   r:   r;   r=   r?   r@   �stripr|   rC   rD   )r   rE   rF   rG   �	mock_pager)   rk   rl   rm   rL   rK   �@py_assert6�@py_assert9�@py_assert8�@py_format11�@py_format13s                   r   �test_extract_text_empty_pages�.TestPDFProcessor.test_extract_text_empty_pagesm   s�  � ��(�(��u�E���H�M�M�*�H� F�	 ��;�<�� �F�	�6:�	�&�&�3�2;���(�(�.����4�4�X��4�K��+�5�v�5�5�5�5�5�+�5�5�5�+�5�5�5�5�5�5�v�5�5�5�5�v�5�5�5�5�5�5�5�!�<�<�.�<�>�.�s�>�*�.�Q�.�Q�.�.�.�.�.�*�.�.�.�.�.�.�s�.�.�.�.�s�.�.�.�.�.�.�6�.�.�.�.�6�.�.�.�<�.�.�.�>�.�.�.�*�.�.�.�Q�.�.�.�.�.�.�.� =� �I�I�h�� F�E�� =�<�� �I�I�h��s/   �K�K( � I&K�&K( �
+K�
+K%�!K( �(L c                 ��  � [         R                  " SSS9 n[        UR                  5      nSSS5         [	        S[        S5      S9   [        R                  " [        SS	9   U R                  R                  W5        SSS5        SSS5        [        R                  " W5        g! , (       d  f       N= f! , (       d  f       N>= f! , (       d  f       NG= f! [        R                  " W5        f = f)
+zATest extract_text handles PyPDF2 exceptions by raising ValueErrorr#   Fr$   Nr'   zPDF read errorrQ   zFailed to extract text from PDFr   )r4   r5   r   r7   r   rS   r   r   rT   r   rY   rC   rD   rU   s      r   �$test_extract_text_exception_handling�5TestPDFProcessor.test_extract_text_exception_handling�   s�   � ��(�(��u�E���H�M�M�*�H� F�	 ��;��Sc�Id�e��]�]�:�5V�W��N�N�/�/��9� X� f�
+ �I�I�h�� F�E�� X�W�� f�e��
+ �I�I�h��sF   �B%�C �C�"B6�>C�C �%
+B3�6
+C	� C�
+C�C �C0)r   N)�__name__�
+__module__�__qualname__�__firstlineno__r   r   rN   rV   rZ   rn   ry   r�   r�   �__static_attributes__� r   r   r
+   r
+   
+   s/   � �(�;� �( �;� �. �. �& r   r
+   )�builtinsr:   �_pytest.assertion.rewrite�	assertion�rewriter<   r   �pathlibr   r4   rC   �unittest.mockr   r   r   �src.pdf_processorr   r   r
+   r�   r   r   �<module>r�      s*   ��  � �� � � 	� 0� 0� 3�B � B r   
+
+// File: tests\__pycache__\test_test_runner.cpython-313-pytest-8.4.1.pyc
+�
+    ���h�(  �                   �   � S SK rS SKJs  Jr  S SKrS SKrS SKJ	r	  S SK
+JrJrJr  S SKJr  S SKJrJr  S SKJr  S SKJr   " S S	5      rg)
+�    N)�Path)�	AsyncMock�Mock�patch)�	dataclass)�
+TestRunner�
+TestResult)�OpenRouterClient)�PDFProcessorc                   ��  � \ rS rSrS r\R                  R                  S 5       r\R                  R                  S 5       r	\R                  R                  S 5       r
+\R                  R                  S 5       r\R                  R                  S 5       r\R                  R                  S 5       r\R                  R                  S	 5       r\R                  R                  S
+ 5       rSrg)�TestTestRunner�   c                 �   � [        [        S9U l        [        [        S9U l        [        U R                  U R                  5      U l        g )N)�spec)r   r
+   �mock_clientr   �mock_pdf_processorr   �test_runner)�selfs    �?C:\Users\marti\Desktop\pdf_tester_gui\tests\test_test_runner.py�setup_method�TestTestRunner.setup_method   s8   � ��%5�6���"&�L�"9���%�d�&6�&6��8O�8O�P���    c              �   ��  ^#   � [        S5      nSnSU R                  R                  l        [	        SSSSS.S	9U R
+                  l        / mS
+[        4U4S jjnU R                  R                  XU5      I Sh  v�N   [        T5      nSoTU:H  of(       Gd  [        R                  " SU4SXE45      S[        R                  " 5       ;   d  [        R                  " [        5      (       a  [        R                   " [        5      OSS[        R                  " 5       ;   d  [        R                  " T5      (       a  [        R                   " T5      OS[        R                   " U5      [        R                   " U5      S.-  nSSU0-  n[#        [        R$                  " U5      5      eS=n=peTS   n	U	R&                  o�U:H  o�(       d�  [        R                  " SU4SX�45      S
+[        R                  " 5       ;   d  [        R                  " U	5      (       a  [        R                   " U	5      OS
+[        R                   " U
+5      S[        R                  " 5       ;   d  [        R                  " U5      (       a  [        R                   " U5      OSS.-  nSSU0-  n[#        [        R$                  " U5      5      eS=p�U	R(                  o�U:H  o�(       d�  [        R                  " SU4SX�45      S
+[        R                  " 5       ;   d  [        R                  " U	5      (       a  [        R                   " U	5      OS
+[        R                   " U
+5      S[        R                  " 5       ;   d  [        R                  " U5      (       a  [        R                   " U5      OSS.-  nSSU0-  n[#        [        R$                  " U5      5      eS=p�U	R*                  n
+SojUL o�(       d�  [        R                  " SU4SX�45      S
+[        R                  " 5       ;   d  [        R                  " U	5      (       a  [        R                   " U	5      OS
+[        R                   " U
+5      [        R                   " U5      S.-  nS S!U0-  n[#        [        R$                  " U5      5      eS=n
+=p�U	R,                  n
+SojU:H  o�(       d�  [        R                  " SU4S"X�45      S
+[        R                  " 5       ;   d  [        R                  " U	5      (       a  [        R                   " U	5      OS
+[        R                   " U
+5      [        R                   " U5      S.-  nS S!U0-  n[#        [        R$                  " U5      5      eS=n
+=p�U	R.                  n
+SojU:H  o�(       d�  [        R                  " SU4S#X�45      S
+[        R                  " 5       ;   d  [        R                  " U	5      (       a  [        R                   " U	5      OS
+[        R                   " U
+5      [        R                   " U5      S.-  nS S!U0-  n[#        [        R$                  " U5      5      eS=n
+=p�U	R0                  n
+SojU:H  o�(       d�  [        R                  " SU4S$X�45      S
+[        R                  " 5       ;   d  [        R                  " U	5      (       a  [        R                   " U	5      OS
+[        R                   " U
+5      [        R                   " U5      S.-  nS S!U0-  n[#        [        R$                  " U5      5      eS=n
+=p�U	R2                  n
+SojUL o�(       d�  [        R                  " SU4S%X�45      S
+[        R                  " 5       ;   d  [        R                  " U	5      (       a  [        R                   " U	5      OS
+[        R                   " U
+5      [        R                   " U5      S.-  nS S!U0-  n[#        [        R$                  " U5      5      eS=n
+=p�g GNx7f)&z%Test successful single test execution�test.pdf�
+test-modelzSample PDF text contentTzThis is a test summary�   g      @��success�content�tokens_used�response_time��return_value�resultc              �   �0   >#   � TR                  U 5        g 7f�N��append�r$   �callback_resultss    �r   �mock_callback�BTestTestRunner.test_run_single_test_success.<locals>.mock_callback&   �   �� � ��#�#�F�+��   �N�   ��==�z0%(py3)s
+{%(py3)s = %(py0)s(%(py1)s)
+} == %(py6)s�lenr*   ��py0�py1�py3�py6�assert %(py8)s�py8r   �z1%(py2)s
+{%(py2)s = %(py0)s.file_path
+} == %(py4)s�	test_file�r5   �py2�py4�assert %(py6)sr8   �z-%(py2)s
+{%(py2)s = %(py0)s.model
+} == %(py4)s�
+test_model��is�z/%(py2)s
+{%(py2)s = %(py0)s.success
+} is %(py5)s�r5   r>   �py5�assert %(py7)s�py7)z0%(py2)s
+{%(py2)s = %(py0)s.response
+} == %(py5)s)z3%(py2)s
+{%(py2)s = %(py0)s.tokens_used
+} == %(py5)s)z5%(py2)s
+{%(py2)s = %(py0)s.response_time
+} == %(py5)s)z-%(py2)s
+{%(py2)s = %(py0)s.error
+} is %(py5)s)r   r   �extract_textr#   r   r   �get_completionr	   r   �_run_single_testr3   �
+@pytest_ar�_call_reprcompare�@py_builtins�locals�_should_repr_global_name�	_saferepr�AssertionError�_format_explanation�	file_path�modelr   �responser    r!   �error)r   r<   rB   r+   �@py_assert2�@py_assert5�@py_assert4�@py_format7�@py_format9r$   �@py_assert1�@py_assert3�@py_format5�@py_format6�@py_format8r*   s                  @r   �test_run_single_test_success�+TestTestRunner.test_run_single_test_success   sl  �� � � ��$�	�!�
+� =V����,�,�9� +4��/�� �	B
+� +����'� ��	,�
+� 	,� ���/�/�	�}�U�U�U� �#�$�)��)��)�)�)�)�)�$�)�)�)�)�)�)�s�)�)�)�)�s�)�)�)�)�)�)�#�)�)�)�)�#�)�)�)�$�)�)�)��)�)�)�)�)�)�)�!�!�$�����,�9�,�,�,�,�,��,�,�,�,�,�,�v�,�,�,�,�v�,�,�,��,�,�,�,�,�,�9�,�,�,�,�9�,�,�,�,�,�,�,��|�|�)�z�)�)�)�)�)�|�)�)�)�)�)�)�v�)�)�)�)�v�)�)�)�|�)�)�)�)�)�)�z�)�)�)�)�z�)�)�)�)�)�)�)��~�~�%��%��%�%�%�%�%�~�%�%�%�%�%�%�v�%�%�%�%�v�%�%�%�~�%�%�%��%�%�%�%�%�%�%����:�":�:�":�:�:�:�:�:��:�:�:�:�:�:�v�:�:�:�:�v�:�:�:��:�:�:�":�:�:�:�:�:�:�:��!�!�(�S�(�S�(�(�(�(�(�!�(�(�(�(�(�(�v�(�(�(�(�v�(�(�(�!�(�(�(�S�(�(�(�(�(�(�(��#�#�*�s�*�s�*�*�*�*�*�#�*�*�*�*�*�*�v�*�*�*�*�v�*�*�*�#�*�*�*�s�*�*�*�*�*�*�*��|�|�#�t�#�t�#�#�#�#�#�|�#�#�#�#�#�#�v�#�#�#�#�v�#�#�#�|�#�#�#�t�#�#�#�#�#�#�#� 	V�s   �A5_3�8_0�9]8_3c              �   ��  ^#   � [        S5      nSnSU R                  R                  l        / mS[        4U4S jjnU R
+                  R                  XU5      I Sh  v�N   [        T5      nSoTU:H  of(       Gd  [        R                  " SU4S	XE45      S
+[        R                  " 5       ;   d  [        R                  " [        5      (       a  [        R                  " [        5      OS
+S[        R                  " 5       ;   d  [        R                  " T5      (       a  [        R                  " T5      OS[        R                  " U5      [        R                  " U5      S.-  nSSU0-  n[        [        R                  " U5      5      eS=n=peTS   n	U	R                   o�U:H  o�(       d�  [        R                  " SU4SX�45      S[        R                  " 5       ;   d  [        R                  " U	5      (       a  [        R                  " U	5      OS[        R                  " U
+5      S[        R                  " 5       ;   d  [        R                  " U5      (       a  [        R                  " U5      OSS.-  nSSU0-  n[        [        R                  " U5      5      eS=p�U	R"                  o�U:H  o�(       d�  [        R                  " SU4SX�45      S[        R                  " 5       ;   d  [        R                  " U	5      (       a  [        R                  " U	5      OS[        R                  " U
+5      S[        R                  " 5       ;   d  [        R                  " U5      (       a  [        R                  " U5      OSS.-  nSSU0-  n[        [        R                  " U5      5      eS=p�U	R$                  n
+SojUL o�(       d�  [        R                  " SU4SX�45      S[        R                  " 5       ;   d  [        R                  " U	5      (       a  [        R                  " U	5      OS[        R                  " U
+5      [        R                  " U5      S.-  nSSU0-  n[        [        R                  " U5      5      eS=n
+=p�U	R&                  n
+SojUL o�(       d�  [        R                  " SU4SX�45      S[        R                  " 5       ;   d  [        R                  " U	5      (       a  [        R                  " U	5      OS[        R                  " U
+5      [        R                  " U5      S.-  nSSU0-  n[        [        R                  " U5      5      eS=n
+=p�U	R(                  n
+SojULo�(       d�  [        R                  " SU4SX�45      S[        R                  " 5       ;   d  [        R                  " U	5      (       a  [        R                  " U	5      OS[        R                  " U
+5      [        R                  " U5      S.-  nSSU0-  n[        [        R                  " U5      5      eS=n
+=p�S o�R(                  ooU;   oD(       d�  [        R                  " S!U4S"X�45      [        R                  " U5      S[        R                  " 5       ;   d  [        R                  " U	5      (       a  [        R                  " U	5      OS[        R                  " U5      S#.-  nSSU0-  n[        [        R                  " U5      5      eS=n=pFg GN�7f)$z,Test handling of PDF text extraction failurer   r   � r$   c              �   �0   >#   � TR                  U 5        g 7fr&   r'   r)   s    �r   r+   �QTestTestRunner.test_run_single_test_pdf_extraction_failure.<locals>.mock_callbackB   r-   r.   Nr/   r0   r2   r3   r*   r4   r9   r:   r   r;   r<   r=   r@   r8   rA   rB   FrC   rE   rF   rH   rI   �z0%(py2)s
+{%(py2)s = %(py0)s.response
+} is %(py5)s��is not�z1%(py2)s
+{%(py2)s = %(py0)s.error
+} is not %(py5)szNo text content extracted��in�z-%(py1)s in %(py5)s
+{%(py5)s = %(py3)s.error
+}�r6   r7   rG   )r   r   rJ   r#   r	   r   rL   r3   rM   rN   rO   rP   rQ   rR   rS   rT   rU   rV   r   rW   rX   �r   r<   rB   r+   rY   rZ   r[   r\   r]   r$   r^   r_   r`   ra   rb   �@py_assert0r*   s                   @r   �+test_run_single_test_pdf_extraction_failure�:TestTestRunner.test_run_single_test_pdf_extraction_failure8   s�  �� � � ��$�	�!�
+� =?����,�,�9���	,�
+� 	,� ���/�/�	�}�U�U�U� �#�$�)��)��)�)�)�)�)�$�)�)�)�)�)�)�s�)�)�)�)�s�)�)�)�)�)�)�#�)�)�)�)�#�)�)�)�$�)�)�)��)�)�)�)�)�)�)�!�!�$�����,�9�,�,�,�,�,��,�,�,�,�,�,�v�,�,�,�,�v�,�,�,��,�,�,�,�,�,�9�,�,�,�,�9�,�,�,�,�,�,�,��|�|�)�z�)�)�)�)�)�|�)�)�)�)�)�)�v�)�)�)�)�v�)�)�)�|�)�)�)�)�)�)�z�)�)�)�)�z�)�)�)�)�)�)�)��~�~�&��&��&�&�&�&�&�~�&�&�&�&�&�&�v�&�&�&�&�v�&�&�&�~�&�&�&��&�&�&�&�&�&�&����&�$�&�$�&�&�&�&�&��&�&�&�&�&�&�v�&�&�&�&�v�&�&�&��&�&�&�$�&�&�&�&�&�&�&��|�|�'�4�'�4�'�'�'�'�'�|�'�'�'�'�'�'�v�'�'�'�'�v�'�'�'�|�'�'�'�4�'�'�'�'�'�'�'�*�:�l�l�:�l�:�:�:�:�:�*�:�:�:�*�:�:�:�:�:�:�f�:�:�:�:�f�:�:�:�l�:�:�:�:�:�:�:� 	V�s   �A[=�[:�Z[=c              �   �  ^#   � [        S5      nSn[        S5      U R                  R                  l        / mS[
+        4U4S jjnU R                  R                  XU5      I Sh  v�N   [        T5      nSoTU:H  of(       Gd  [        R                  " SU4S	XE45      S
+[        R                  " 5       ;   d  [        R                  " [        5      (       a  [        R                  " [        5      OS
+S[        R                  " 5       ;   d  [        R                  " T5      (       a  [        R                  " T5      OS[        R                  " U5      [        R                  " U5      S.-  nSSU0-  n[        [        R                   " U5      5      eS=n=peTS   n	U	R"                  n
+SojUL o�(       d�  [        R                  " SU4SX�45      S[        R                  " 5       ;   d  [        R                  " U	5      (       a  [        R                  " U	5      OS[        R                  " U
+5      [        R                  " U5      S.-  nSSU0-  n[        [        R                   " U5      5      eS=n
+=p�So�R$                  onU;   oD(       d�  [        R                  " SU4SX�45      [        R                  " U5      S[        R                  " 5       ;   d  [        R                  " U	5      (       a  [        R                  " U	5      OS[        R                  " U5      S.-  nSSU0-  n[        [        R                   " U5      5      eS=n=pFg GN�7f)z2Test handling when PDF extraction raises exceptionr   r   z/Failed to extract text from PDF: corrupted filer$   c              �   �0   >#   � TR                  U 5        g 7fr&   r'   r)   s    �r   r+   �STestTestRunner.test_run_single_test_pdf_extraction_exception.<locals>.mock_callback]   r-   r.   Nr/   r0   r2   r3   r*   r4   r9   r:   r   FrC   rE   rF   rH   rI   zFailed to extract text from PDFrm   ro   rp   )r   �
+ValueErrorr   rJ   �side_effectr	   r   rL   r3   rM   rN   rO   rP   rQ   rR   rS   rT   r   rX   )r   r<   rB   r+   rY   rZ   r[   r\   r]   r$   r^   r_   ra   rb   rr   r*   s                  @r   �-test_run_single_test_pdf_extraction_exception�<TestTestRunner.test_run_single_test_pdf_extraction_exceptionS   s�  �� � � ��$�	�!�
+� <F�Fw�;x����,�,�8���	,�
+� 	,� ���/�/�	�}�U�U�U� �#�$�)��)��)�)�)�)�)�$�)�)�)�)�)�)�s�)�)�)�)�s�)�)�)�)�)�)�#�)�)�)�)�#�)�)�)�$�)�)�)��)�)�)�)�)�)�)�!�!�$���~�~�&��&��&�&�&�&�&�~�&�&�&�&�&�&�v�&�&�&�&�v�&�&�&�~�&�&�&��&�&�&�&�&�&�&�0�@�L�L�@�L�@�@�@�@�@�0�@�@�@�0�@�@�@�@�@�@�F�@�@�@�@�F�@�@�@�L�@�@�@�@�@�@�@� 	V�s   �A!M�$M�%K!Mc              �   �4  ^#   � [        S5      nSnSU R                  R                  l        [	        SSS.S9U R
+                  l        / mS[        4U4S	 jjnU R                  R                  XU5      I S
+h  v�N   [        T5      nSoTU:H  of(       Gd  [        R                  " SU4SXE45      S[        R                  " 5       ;   d  [        R                  " [        5      (       a  [        R                   " [        5      OSS[        R                  " 5       ;   d  [        R                  " T5      (       a  [        R                   " T5      OS[        R                   " U5      [        R                   " U5      S.-  nSSU0-  n[#        [        R$                  " U5      5      eS
+=n=peTS   n	U	R&                  o�U:H  o�(       d�  [        R                  " SU4SX�45      S[        R                  " 5       ;   d  [        R                  " U	5      (       a  [        R                   " U	5      OS[        R                   " U
+5      S[        R                  " 5       ;   d  [        R                  " U5      (       a  [        R                   " U5      OSS.-  nSSU0-  n[#        [        R$                  " U5      5      eS
+=p�U	R(                  o�U:H  o�(       d�  [        R                  " SU4SX�45      S[        R                  " 5       ;   d  [        R                  " U	5      (       a  [        R                   " U	5      OS[        R                   " U
+5      S[        R                  " 5       ;   d  [        R                  " U5      (       a  [        R                   " U5      OSS.-  nSSU0-  n[#        [        R$                  " U5      5      eS
+=p�U	R*                  n
+SojUL o�(       d�  [        R                  " SU4SX�45      S[        R                  " 5       ;   d  [        R                  " U	5      (       a  [        R                   " U	5      OS[        R                   " U
+5      [        R                   " U5      S.-  nSSU0-  n[#        [        R$                  " U5      5      eS
+=n
+=p�U	R,                  n
+S
+ojUL o�(       d�  [        R                  " SU4S X�45      S[        R                  " 5       ;   d  [        R                  " U	5      (       a  [        R                   " U	5      OS[        R                   " U
+5      [        R                   " U5      S.-  nSSU0-  n[#        [        R$                  " U5      5      eS
+=n
+=p�U	R.                  n
+S
+ojULo�(       d�  [        R                  " S!U4S"X�45      S[        R                  " 5       ;   d  [        R                  " U	5      (       a  [        R                   " U	5      OS[        R                   " U
+5      [        R                   " U5      S.-  nSSU0-  n[#        [        R$                  " U5      5      eS
+=n
+=p�So�R.                  ooU;   oD(       d�  [        R                  " S#U4S$X�45      [        R                   " U5      S[        R                  " 5       ;   d  [        R                  " U	5      (       a  [        R                   " U	5      OS[        R                   " U5      S%.-  nSSU0-  n[#        [        R$                  " U5      5      eS
+=n=pFg
+ GN�7f)&z'Test handling of OpenRouter API failurer   r   zValid PDF contentFzHTTP error: 401 Unauthorized)r   rX   r"   r$   c              �   �0   >#   � TR                  U 5        g 7fr&   r'   r)   s    �r   r+   �FTestTestRunner.test_run_single_test_api_failure.<locals>.mock_callbackz   r-   r.   Nr/   r0   r2   r3   r*   r4   r9   r:   r   r;   r<   r=   r@   r8   rA   rB   rC   rE   rF   rH   rI   ri   rj   rl   rm   ro   rp   )r   r   rJ   r#   r   r   rK   r	   r   rL   r3   rM   rN   rO   rP   rQ   rR   rS   rT   rU   rV   r   rW   rX   rq   s                   @r   � test_run_single_test_api_failure�/TestTestRunner.test_run_single_test_api_failurej   s�  �� � � ��$�	�!�
+� =P����,�,�9� +4��3�B
+� +����'�
+ ��	,�
+� 	,� ���/�/�	�}�U�U�U� �#�$�)��)��)�)�)�)�)�$�)�)�)�)�)�)�s�)�)�)�)�s�)�)�)�)�)�)�#�)�)�)�)�#�)�)�)�$�)�)�)��)�)�)�)�)�)�)�!�!�$�����,�9�,�,�,�,�,��,�,�,�,�,�,�v�,�,�,�,�v�,�,�,��,�,�,�,�,�,�9�,�,�,�,�9�,�,�,�,�,�,�,��|�|�)�z�)�)�)�)�)�|�)�)�)�)�)�)�v�)�)�)�)�v�)�)�)�|�)�)�)�)�)�)�z�)�)�)�)�z�)�)�)�)�)�)�)��~�~�&��&��&�&�&�&�&�~�&�&�&�&�&�&�v�&�&�&�&�v�&�&�&�~�&�&�&��&�&�&�&�&�&�&����&�$�&�$�&�&�&�&�&��&�&�&�&�&�&�v�&�&�&�&�v�&�&�&��&�&�&�$�&�&�&�&�&�&�&��|�|�'�4�'�4�'�'�'�'�'�|�'�'�'�'�'�'�v�'�'�'�'�v�'�'�'�|�'�'�'�4�'�'�'�'�'�'�'�-�=���=��=�=�=�=�=�-�=�=�=�-�=�=�=�=�=�=��=�=�=�=��=�=�=��=�=�=�=�=�=�=� 	V�s   �A3\�6\�7Z\c              �   �  ^#   � [        S5      nSn[        S5      U R                  R                  l        / mS[
+        4U4S jjnU R                  R                  XU5      I Sh  v�N   [        T5      nSoTU:H  of(       Gd  [        R                  " SU4S	XE45      S
+[        R                  " 5       ;   d  [        R                  " [        5      (       a  [        R                  " [        5      OS
+S[        R                  " 5       ;   d  [        R                  " T5      (       a  [        R                  " T5      OS[        R                  " U5      [        R                  " U5      S.-  nSSU0-  n[        [        R                   " U5      5      eS=n=peTS   n	U	R"                  n
+SojUL o�(       d�  [        R                  " SU4SX�45      S[        R                  " 5       ;   d  [        R                  " U	5      (       a  [        R                  " U	5      OS[        R                  " U
+5      [        R                  " U5      S.-  nSSU0-  n[        [        R                   " U5      5      eS=n
+=p�U	R$                  n
+SojU:H  o�(       d�  [        R                  " SU4SX�45      S[        R                  " 5       ;   d  [        R                  " U	5      (       a  [        R                  " U	5      OS[        R                  " U
+5      [        R                  " U5      S.-  nSSU0-  n[        [        R                   " U5      5      eS=n
+=p�g GN�7f)z&Test handling of unexpected exceptionsr   r   zUnexpected errorr$   c              �   �0   >#   � TR                  U 5        g 7fr&   r'   r)   s    �r   r+   �MTestTestRunner.test_run_single_test_exception_handling.<locals>.mock_callback�   r-   r.   Nr/   r0   r2   r3   r*   r4   r9   r:   r   FrC   rE   rF   rH   rI   )z-%(py2)s
+{%(py2)s = %(py0)s.error
+} == %(py5)s)r   �	Exceptionr   rJ   ry   r	   r   rL   r3   rM   rN   rO   rP   rQ   rR   rS   rT   r   rX   )r   r<   rB   r+   rY   rZ   r[   r\   r]   r$   r^   r_   ra   rb   r*   s                 @r   �'test_run_single_test_exception_handling�6TestTestRunner.test_run_single_test_exception_handling�   s�  �� � � ��$�	�!�
+� <E�EW�;X����,�,�8���	,�
+� 	,� ���/�/�	�}�U�U�U� �#�$�)��)��)�)�)�)�)�$�)�)�)�)�)�)�s�)�)�)�)�s�)�)�)�)�)�)�#�)�)�)�)�#�)�)�)�$�)�)�)��)�)�)�)�)�)�)�!�!�$���~�~�&��&��&�&�&�&�&�~�&�&�&�&�&�&�v�&�&�&�&�v�&�&�&�~�&�&�&��&�&�&�&�&�&�&��|�|�1�1�1�1�1�1�1�1�1�|�1�1�1�1�1�1�v�1�1�1�1�v�1�1�1�|�1�1�1�1�1�1�1�1�1�1�1� 	V�s   �A!M	�$M�%K"M	c              �   �  ^#   � [        S5      [        S5      /nSS/nSU R                  R                  l        [	        SSSS	S
+.S9U R
+                  l        / mS[        4U4S jjnU R                  R                  XU5      I Sh  v�N   [        T5      nSoTU:H  of(       Gd  [        R                  " SU4SXE45      S[        R                  " 5       ;   d  [        R                  " [        5      (       a  [        R                   " [        5      OSS[        R                  " 5       ;   d  [        R                  " T5      (       a  [        R                   " T5      OS[        R                   " U5      [        R                   " U5      S.-  nSSU0-  n[#        [        R$                  " U5      5      eS=n=peT V	s/ s H  o�R&                  U	R(                  4PM     n
+n	[        S5      S4[        S5      S4[        S5      S4[        S5      S4/nU H�  nX�;   o�(       d�  [        R                  " SU4SX�45      S[        R                  " 5       ;   d  [        R                  " U5      (       a  [        R                   " U5      OSS[        R                  " 5       ;   d  [        R                  " U
+5      (       a  [        R                   " U
+5      OSS.-  nSSU0-  n[#        [        R$                  " U5      5      eSnM�     g GNys  sn	f 7f)z6Test running tests on multiple file/model combinationsz	file1.pdfz	file2.pdf�model1�model2zSample contentT�Summary�d   �      �?r   r"   r$   c              �   �0   >#   � TR                  U 5        g 7fr&   r'   r)   s    �r   r+   �STestTestRunner.test_run_tests_on_files_multiple_combinations.<locals>.mock_callback�   r-   r.   N�   r0   r2   r3   r*   r4   r9   r:   rm   )z%(py0)s in %(py2)s�expected�combinations)r5   r>   zassert %(py4)sr?   )r   r   rJ   r#   r   r   rK   r	   r   �run_tests_on_filesr3   rM   rN   rO   rP   rQ   rR   rS   rT   rU   rV   )r   �
+test_files�test_modelsr+   rY   rZ   r[   r\   r]   �rr�   �expected_combinationsr�   r^   �@py_format3r`   r*   s                   @r   �-test_run_tests_on_files_multiple_combinations�<TestTestRunner.test_run_tests_on_files_multiple_combinations�   s  �� � � �;�'��k�):�;�
+���*�� =M����,�,�9� +4�� �� �	B
+� +����'� ��	,�
+� 	,� ���1�1�*�=�Y�Y�Y� �#�$�)��)��)�)�)�)�)�$�)�)�)�)�)�)�s�)�)�)�)�s�)�)�)�)�)�)�#�)�)�)�)�#�)�)�)�$�)�)�)��)�)�)�)�)�)�)� 9I�I�8H�1���a�g�g�.�8H��I��+���)��+���)��+���)��+���)�	!
+�� .�H��+�+�+�+�+�8�+�+�+�+�+�+�8�+�+�+�+�8�+�+�+�+�+�+�|�+�+�+�+�|�+�+�+�+�+�+�+� .� 	Z�� J�s&   �BL�K>�D2L�8!L�D&L�Lc              �   ��
+  ^^#   � [        S5      nSnSS-  nX0R                  R                  l        / mU4S jnX@R                  l        / mS[        4U4S jjnU R                  R                  XU5      I Sh  v�N   [        T5      nS	ovU:H  o�(       Gd  [        R                  " S
+U4SXg45      S[        R                  " 5       ;   d  [        R                  " [        5      (       a  [        R                  " [        5      OSS[        R                  " 5       ;   d  [        R                  " T5      (       a  [        R                  " T5      OS[        R                  " U5      [        R                  " U5      S.-  n	SSU	0-  n
+[!        [        R"                  " U
+5      5      eS=n=p�TS   nSo�U;   of(       d�  [        R                  " SU4SX�45      [        R                  " U5      S[        R                  " 5       ;   d  [        R                  " U5      (       a  [        R                  " U5      OSS.-  nSSU0-  n[!        [        R"                  " U5      5      eS=p�So�U;   of(       d�  [        R                  " SU4SX�45      [        R                  " U5      S[        R                  " 5       ;   d  [        R                  " U5      (       a  [        R                  " U5      OSS.-  nSSU0-  n[!        [        R"                  " U5      5      eS=p�UR$                  nSnU" U5      nSnUU:  nU(       d�  [        R                  " SU4SUU45      S[        R                  " 5       ;   d  [        R                  " U5      (       a  [        R                  " U5      OS[        R                  " U5      [        R                  " U5      [        R                  " U5      [        R                  " U5      S.-  nSSU0-  n[!        [        R"                  " U5      5      eS=n=n=n=nnSSKJn  UR$                  nSnU" U5      owU:*  nU(       Gd  [        R                  " S U4S!UU45      S[        R                  " 5       ;   d  [        R                  " U5      (       a  [        R                  " U5      OS[        R                  " U5      [        R                  " U5      [        R                  " U5      S"[        R                  " 5       ;   d  [        R                  " U5      (       a  [        R                  " U5      OS"S#.-  n
+S$S%U
+0-  n[!        [        R"                  " U5      5      eS=n=n=nng GN�7f)&z?Test that prompt is constructed correctly and text is truncatedr   r   �Ai�  c              �   �<   >#   � TR                  U5        SSSSS.$ 7f)NTr�   r�   r�   r   r'   �rV   �prompt�captured_promptss     �r   �capture_completion�RTestTestRunner.test_prompt_construction_and_truncation.<locals>.capture_completion�   s*   �� � ��#�#�F�+��$�"�!$�	� ��   �r$   c              �   �0   >#   � TR                  U 5        g 7fr&   r'   r)   s    �r   r+   �MTestTestRunner.test_prompt_construction_and_truncation.<locals>.mock_callback�   r-   r.   Nr/   r0   r2   r3   r�   r4   r9   r:   r   �Summarize the following textrm   )z%(py1)s in %(py3)sr�   �r6   r7   �assert %(py5)srG   z3-5 bullet points)�<)zJ%(py6)s
+{%(py6)s = %(py2)s
+{%(py2)s = %(py0)s.count
+}(%(py4)s)
+} < %(py9)s)r5   r>   r?   r8   �py9zassert %(py11)s�py11)�MAX_PROMPT_LENGTH)�<=)zK%(py6)s
+{%(py6)s = %(py2)s
+{%(py2)s = %(py0)s.count
+}(%(py4)s)
+} <= %(py8)sr�   )r5   r>   r?   r8   r:   zassert %(py10)s�py10)r   r   rJ   r#   r   rK   r	   r   rL   r3   rM   rN   rO   rP   rQ   rR   rS   rT   �count�src.test_runnerr�   )r   r<   rB   �	long_textr�   r+   rY   rZ   r[   r\   r]   r�   rr   �@py_format4ra   r^   r_   �@py_assert8�@py_assert7�@py_format10�@py_format12r�   �@py_format11r*   r�   s                          @@r   �'test_prompt_construction_and_truncation�6TestTestRunner.test_prompt_construction_and_truncation�   s4  �� � � ��$�	�!�
+� �$�J�	�<E���,�,�9� ��	� +=���'���	,�
+� 	,� ���/�/�	�}�U�U�U� �#�$�)��)��)�)�)�)�)�$�)�)�)�)�)�)�s�)�)�)�)�s�)�)�)�)�)�)�#�)�)�)�)�#�)�)�)�$�)�)�)��)�)�)�)�)�)�)�!�!�$��-�7��7�7�7�7�7�-�7�7�7�-�7�7�7�7�7�7��7�7�7�7��7�7�7�7�7�7�7�"�,�f�,�,�,�,�,�"�,�,�,�"�,�,�,�,�,�,�f�,�,�,�,�f�,�,�,�,�,�,�,��|�|�'�C�'�|�C� �'�4�'� �4�'�'�'�'�'� �4�'�'�'�'�'�'�v�'�'�'�'�v�'�'�'�|�'�'�'�C�'�'�'� �'�'�'�4�'�'�'�'�'�'�'�'�5��|�|�5�C�5�|�C� �5�$5�5�5�5�5�5� �$5�5�5�5�5�5�5�v�5�5�5�5�v�5�5�5�|�5�5�5�C�5�5�5� �5�5�5�5�5�5�$5�5�5�5�5�$5�5�5�5�5�5�5�5�5� 	V�s   �A4U6�8U3�9S;U6c              �   �f  ^^#   � [        S5      nSnSn[        U R                  U R                  U5      nSnXPR                  R                  l        / mU4S jnX`R                  l        / mS[        4U4S jjnUR                  XU5      I Sh  v�N   [        T5      nS	o�U	:H  o�(       Gd  [        R                  " S
+U
+4SX�45      S[        R                  " 5       ;   d  [        R                  " [        5      (       a  [        R                  " [        5      OSS[        R                  " 5       ;   d  [        R                  " T5      (       a  [        R                  " T5      OS[        R                  " U5      [        R                  " U	5      S.-  nSSU0-  n[!        [        R"                  " U5      5      eS=n=p�TS   nSo�U:H  o�(       d�  [        R                  " S
+U4SX�45      S[        R                  " 5       ;   d  [        R                  " U5      (       a  [        R                  " U5      OS[        R                  " U5      S.-  nSSU0-  n[!        [        R"                  " U5      5      eS=p�SnUU;  o�(       d�  [        R                  " SU4SUU45      [        R                  " U5      S[        R                  " 5       ;   d  [        R                  " U5      (       a  [        R                  " U5      OSS.-  nSSU0-  n[!        [        R"                  " U5      5      eS=nng GN�7f)z2Test that custom prompt template is used correctlyr   r   z(Please analyze this document: {pdf_text}zSample PDF contentc              �   �<   >#   � TR                  U5        SSSSS.$ 7f)NTzAnalysis result�2   r�   r   r'   r�   s     �r   r�   �FTestTestRunner.test_custom_prompt_template.<locals>.capture_completion  s*   �� � ��#�#�F�+��,�!�!$�	� �r�   r$   c              �   �0   >#   � TR                  U 5        g 7fr&   r'   r)   s    �r   r+   �ATestTestRunner.test_custom_prompt_template.<locals>.mock_callback  r-   r.   Nr/   r0   r2   r3   r�   r4   r9   r:   r   z0Please analyze this document: Sample PDF content)z%(py0)s == %(py3)sr�   )r5   r7   r�   rG   r�   )�not in)z%(py1)s not in %(py3)sr�   )r   r   r   r   rJ   r#   rK   r	   rL   r3   rM   rN   rO   rP   rQ   rR   rS   rT   )r   r<   rB   �custom_template�custom_runner�	test_textr�   r+   rY   rZ   r[   r\   r]   r�   r^   r�   ra   rr   r*   r�   s                     @@r   �test_custom_prompt_template�*TestTestRunner.test_custom_prompt_template�   s�  �� � � ��$�	�!�
+� E��"�4�#3�#3�T�5L�5L�o�^�� )�	�<E���,�,�9� ��	� +=���'���	,�
+� 	,� �,�,�Y�M�R�R�R� �#�$�)��)��)�)�)�)�)�$�)�)�)�)�)�)�s�)�)�)�)�s�)�)�)�)�)�)�#�)�)�)�)�#�)�)�)�$�)�)�)��)�)�)�)�)�)�)�!�!�$��K�K�K�K�K�K�K�K�v�K�K�K�K�K�K�v�K�K�K�K�v�K�K�K�K�K�K�K�K�K�K�K�-�;�-�V�;�;�;�;�;�-�V�;�;�;�-�;�;�;�;�;�;�V�;�;�;�;�V�;�;�;�;�;�;�;� 	S�s   �B
+L1�L.�J L1)r   r   r   N)�__name__�
+__module__�__qualname__�__firstlineno__r   �pytest�mark�asynciorc   rs   rz   r   r�   r�   r�   r�   �__static_attributes__� r   r   r   r      s�   � �Q�
+ �[�[���#$� �#$�J �[�[���;� �;�4 �[�[���A� �A�, �[�[���>� �>�@ �[�[���2� �2�, �[�[���$,� �$,�L �[�[���'6� �'6�R �[�[���%<� �%<r   r   )�builtinsrO   �_pytest.assertion.rewrite�	assertion�rewriterM   r�   r�   �pathlibr   �unittest.mockr   r   r   �dataclassesr   r�   r   r	   �src.openrouter_clientr
+   �src.pdf_processorr   r   r�   r   r   �<module>r�      s0   ��  � �� � � 0� 0� !� 2� 2� *�M<� M<r   
+
+// File: tests\__pycache__\__init__.cpython-313.pyc
+�
+    ㉷h   �                   �   � g )N� r   �    �7C:\Users\marti\Desktop\pdf_tester_gui\tests\__init__.py�<module>r      s   �r   
