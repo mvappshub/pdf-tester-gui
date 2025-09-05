@@ -122,6 +122,42 @@ class TestPDFProcessor:
 
                 assert "--- Page Break ---" in result  # Should still have page break
                 assert len(result.strip()) > 0  # Should not be completely empty
+
+                # However, this should be considered a failure case in real usage
+                # because no actual content was extracted (only page breaks)
+                actual_content = result.replace("--- Page Break ---", "").strip()
+                assert len(actual_content) == 0  # No real content extracted
+        finally:
+            os.unlink(tmp_path)
+
+    def test_extract_text_requires_real_content(self):
+        """Test that extraction with real content is distinguishable from empty pages"""
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+
+        try:
+            with patch('src.pdf_processor.PyPDF2.PdfReader') as mock_reader:
+                # Mock pages: one empty, one with content
+                mock_empty_page = Mock()
+                mock_empty_page.extract_text.return_value = None
+
+                mock_content_page = Mock()
+                mock_content_page.extract_text.return_value = "Track 1: Song Title"
+
+                mock_reader.return_value.pages = [mock_empty_page, mock_content_page]
+
+                result = self.processor.extract_text(tmp_path, max_pages=2)
+
+                # Should have page breaks
+                assert "--- Page Break ---" in result
+
+                # Should have real content from second page
+                assert "Track 1: Song Title" in result
+
+                # Real content should be distinguishable from just page breaks
+                actual_content = result.replace("--- Page Break ---", "").strip()
+                assert len(actual_content) > 0  # Has real content
+                assert "Track 1: Song Title" in actual_content
         finally:
             os.unlink(tmp_path)
 

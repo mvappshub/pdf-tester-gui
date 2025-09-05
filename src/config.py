@@ -11,10 +11,13 @@ load_dotenv()
 # Configuration file path
 CONFIG_FILE = Path("config.json")
 
+# Import the correct prompt template
+from src.constants import DEFAULT_PROMPT_TEMPLATE, MAX_PROMPT_LENGTH
+
 # Default configuration
 DEFAULT_CONFIG = {
-    "prompt_template": "Summarize the following text extracted from a PDF document in 3-5 bullet points:\n\n---\n{pdf_text}\n---",
-    "max_prompt_length": 4000,
+    "prompt_template": DEFAULT_PROMPT_TEMPLATE,
+    "max_prompt_length": MAX_PROMPT_LENGTH,
     "default_models": ["mistralai/mistral-7b-instruct:free"],
     "window_width": 1200,
     "window_height": 800
@@ -70,7 +73,7 @@ class Config:
     
     def get_max_prompt_length(self) -> int:
         """Get the maximum prompt length."""
-        return self.get("max_prompt_length", DEFAULT_CONFIG["max_prompt_length"])
+        return self.get("max_prompt_length", MAX_PROMPT_LENGTH)
     
     def get_default_models(self) -> list:
         """Get the list of default selected models."""

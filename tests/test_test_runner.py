@@ -1,233 +1,213 @@
-from __future__ import annotations
+import pytest
 import asyncio
-from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Callable, Awaitable, Any, Dict, Optional
+from unittest.mock import AsyncMock, Mock, patch
 import json
 
+from src.test_runner import TestRunner, TestResult
 from src.openrouter_client import OpenRouterClient
 from src.pdf_processor import PDFProcessor
-from src.parsers import parse_duration_to_seconds, normalize_side
-from src.models.vinyl_cutting_sheet_model import AlbumData
-
-# Konfigurace
-MAX_PROMPT_LENGTH = 4000  # znaky
-
-DEFAULT_PROMPT_TEMPLATE = """Extrahuj z následujícího textu obsah vinyl cutting sheetu a vrať POUZE validní JSON podle tohoto schématu:
-{
-  "source_type": "pdf",
-  "source_path": "<plná cesta k PDF>",
-  "album_title": "string or null",
-  "tracks": [
-    {"title":"string","side":"A|B|C|D|E|F|G|H","position":1,"length_seconds":180}
-  ],
-  "side_lengths": {"A": "mm:SS", "B": "mm:SS"}
-}
-POKYNY:
-- Vracej JEN JSON (bez vysvětlení, bez komentářů).
-- Side normalizuj (např. "I/II"→"A/B", "1/2"→"A/B").
-- Pozice musí být 1..n bez duplicit pro každou stranu.
-- Pokud chybí délka, dej 0 do "length_seconds". NIKDY nevracej pole "length".
-- "source_path" nastav přesně na: {source_path}
-- Pokud v textu nic nenajdeš, vrať prázdné "tracks": []
-
-PDF TEXT:
----
-{pdf_text}
----
-"""
-
-@dataclass
-class TestResult:
-    file_path: Path
-    model: str
-    success: bool
-    response: str | None = None
-    tokens_used: int = 0
-    response_time: float = 0.0
-    error: str | None = None
-    json_result: dict | None = None
-    raw: str | None = None
+from src.constants import DEFAULT_PROMPT_TEMPLATE
 
 
-class TestRunner:
-    def __init__(self, client: OpenRouterClient, pdf_processor: PDFProcessor, prompt_template: str | None = None):
-        self.client = client
-        self.pdf_processor = pdf_processor
-        self.prompt_template = prompt_template or DEFAULT_PROMPT_TEMPLATE
-        self._cancel: bool = False
-        self._tasks: list[asyncio.Task[Any]] = []
+class TestTestRunner:
+    def setup_method(self):
+        """Setup test fixtures"""
+        self.mock_client = Mock(spec=OpenRouterClient)
+        self.mock_pdf_processor = Mock(spec=PDFProcessor)
+        self.test_runner = TestRunner(self.mock_client, self.mock_pdf_processor)
 
-    def request_cancel(self) -> None:
-        """Požadavek na zrušení dalších úloh + zrušení rozběhnutých coroutine."""
-        self._cancel = True
-        for t in list(self._tasks):
-            if not t.done() and not t.cancelled():
-                t.cancel()
+    def test_init(self):
+        """Test TestRunner initialization"""
+        assert self.test_runner.client == self.mock_client
+        assert self.test_runner.pdf_processor == self.mock_pdf_processor
+        assert self.test_runner.prompt_template == DEFAULT_PROMPT_TEMPLATE
+        assert self.test_runner._cancel is False
+        assert self.test_runner._tasks == []
 
-    async def run_tests_on_files(
-        self,
-        file_paths: List[Path],
-        models: List[str],
-        on_result_callback: Callable[[TestResult], Awaitable[None]],
-        concurrency: int = 3,
-    ):
-        """
-        Spustí testy s omezením souběhu. Respektuje cancel.
-        """
-        self._cancel = False
-        self._tasks.clear()
-        sem = asyncio.Semaphore(concurrency)
+    def test_request_cancel(self):
+        """Test request_cancel sets cancel flag and cancels tasks"""
+        # Create mock tasks
+        mock_task1 = Mock()
+        mock_task1.done.return_value = False
+        mock_task1.cancelled.return_value = False
 
-        async def bounded(task_coro):
-            async with sem:
-                return await task_coro
+        mock_task2 = Mock()
+        mock_task2.done.return_value = True  # Already done
 
-        async def schedule_one(fp: Path, model: str):
-            if self._cancel:
-                return
-            try:
-                await bounded(self._run_single_test(fp, model, on_result_callback))
-            except asyncio.CancelledError:
-                # potichu ignorujeme – uživatel zrušil
-                return
+        self.test_runner._tasks = [mock_task1, mock_task2]
 
-        # plánuj postupně; při cancelu přestaneš přidávat nové
-        for file_path in file_paths:
-            for model in models:
-                if self._cancel:
-                    break
-                t = asyncio.create_task(schedule_one(file_path, model))
-                self._tasks.append(t)
-            if self._cancel:
-                break
+        # Call request_cancel
+        self.test_runner.request_cancel()
 
-        if not self._tasks:
-            return
+        # Verify cancel flag is set
+        assert self.test_runner._cancel is True
 
-        # počkej na doběhnutí rozplánovaných (zrušené ignoruj)
-        results = await asyncio.gather(*self._tasks, return_exceptions=True)
-        # uklid
-        self._tasks.clear()
-        # vyhoď nečekané chyby (ne CancelledError)
-        for r in results:
-            if isinstance(r, Exception) and not isinstance(r, asyncio.CancelledError):
-                # nepropagujeme – GUI stejně zobrazuje chyby per-úlohu
-                pass
+        # Verify only non-done task was cancelled
+        mock_task1.cancel.assert_called_once()
+        assert not hasattr(mock_task2, 'cancel') or not mock_task2.cancel.called
 
-    async def _try_repair_json(self, raw_text: Optional[str]) -> Optional[dict]:
-        """Naivní oprava: vezme první {...} blok a zkusí ho parse."""
-        if not raw_text:
-            return None
-        try:
-            start = raw_text.find("{")
-            end = raw_text.rfind("}")
-            if start != -1 and end != -1 and end > start:
-                return json.loads(raw_text[start : end + 1])
-        except Exception:
-            return None
-        return None
+    @pytest.mark.asyncio
+    async def test_run_tests_on_files_empty_lists(self):
+        """Test run_tests_on_files with empty file/model lists"""
+        callback = AsyncMock()
 
-    async def _run_single_test(
-        self,
-        file_path: Path,
-        model: str,
-        on_result_callback: Callable[[TestResult], Awaitable[None]],
-    ):
-        # Uživatel zrušil? skonči hned
-        if self._cancel:
-            raise asyncio.CancelledError()
+        await self.test_runner.run_tests_on_files([], [], callback)
 
-        try:
-            # 1) PDF → text
-            pdf_text = self.pdf_processor.extract_text(file_path)
-            if not pdf_text.strip():
-                raise ValueError(f"No text content extracted from {file_path.name}")
+        # Should not call callback for empty lists
+        callback.assert_not_called()
+        assert self.test_runner._cancel is False
+        assert self.test_runner._tasks == []
 
-            truncated_text = pdf_text[:MAX_PROMPT_LENGTH]
-            prompt = (self.prompt_template or DEFAULT_PROMPT_TEMPLATE).format(
-                pdf_text=truncated_text, source_path=str(file_path)
+    @pytest.mark.asyncio
+    async def test_cancel_functionality(self):
+        """Test that request_cancel properly cancels running tasks"""
+        callback = AsyncMock()
+
+        # Create a task that we can cancel
+        async def long_running_task():
+            await asyncio.sleep(1)  # Long enough to be cancelled
+
+        task = asyncio.create_task(long_running_task())
+        self.test_runner._tasks = [task]
+
+        # Cancel the task
+        self.test_runner.request_cancel()
+
+        # Wait a bit for cancellation to take effect
+        await asyncio.sleep(0.1)
+
+        # Verify task was cancelled
+        assert task.cancelled()
+        assert self.test_runner._cancel is True
+
+    @pytest.mark.asyncio
+    async def test_try_repair_json_valid(self):
+        """Test _try_repair_json with valid JSON that meets schema requirements"""
+        raw_text = 'Some text before {"source_type": "pdf", "source_path": "/test.pdf", "tracks": []} some text after'
+
+        result = await self.test_runner._try_repair_json(raw_text)
+
+        assert result == {"source_type": "pdf", "source_path": "/test.pdf", "tracks": []}
+
+    @pytest.mark.asyncio
+    async def test_try_repair_json_invalid(self):
+        """Test _try_repair_json with invalid JSON"""
+        raw_text = 'Some text with no valid JSON'
+
+        result = await self.test_runner._try_repair_json(raw_text)
+
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_try_repair_json_empty(self):
+        """Test _try_repair_json with empty input"""
+        result = await self.test_runner._try_repair_json("")
+        assert result is None
+
+        result = await self.test_runner._try_repair_json(None)
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_run_single_test_cancelled_early(self):
+        """Test _run_single_test raises CancelledError when cancelled"""
+        self.test_runner._cancel = True
+        callback = AsyncMock()
+
+        with pytest.raises(asyncio.CancelledError):
+            await self.test_runner._run_single_test(
+                Path("test.pdf"), "model1", callback
             )
 
-            system = "You strictly output JSON only. No explanations. Domain: vinyl cutting sheets."
+    @pytest.mark.asyncio
+    async def test_run_single_test_pdf_extraction_error(self):
+        """Test _run_single_test handles PDF extraction errors"""
+        callback = AsyncMock()
 
-            # 2) JSON-first volání
-            r_json: Optional[Dict[str, Any]] = None
-            if hasattr(self.client, "chat_json"):
-                r_json = await self.client.chat_json(model, system, prompt)
+        # Mock PDF processor to raise error
+        self.mock_pdf_processor.extract_text.side_effect = ValueError("PDF extraction failed")
 
-            parsed: Optional[Dict[str, Any]] = None
-            raw: Optional[str] = None
-            tokens_used = 0
-            rt = 0.0
+        # Should complete with error
+        await self.test_runner._run_single_test(
+            Path("test.pdf"), "model1", callback
+        )
 
-            if r_json is not None:
-                raw = r_json.get("raw")
-                tokens_used = int(r_json.get("tokens_used", 0) or 0)
-                rt = float(r_json.get("response_time", 0.0) or 0.0)
+        # Verify callback was called with error result
+        callback.assert_called_once()
+        result = callback.call_args[0][0]
+        assert result.success is False
+        assert "PDF extraction failed" in result.error
 
-                if r_json.get("success"):
-                    parsed = r_json.get("json")  # type: ignore[assignment]
-                else:
-                    parsed = await self._try_repair_json(raw)
-                    if not parsed and hasattr(self.client, "get_completion"):
-                        r_text = await self.client.get_completion(model, prompt)
-                        if r_text.get("success"):
-                            raw2 = r_text.get("content") or ""
-                            repaired = await self._try_repair_json(raw2)
-                            if repaired:
-                                parsed = repaired
-                                raw = raw2
-                                tokens_used = int(r_text.get("tokens_used", 0) or 0)
-                                rt = float(r_text.get("response_time", 0.0) or 0.0)
-                    if not parsed:
-                        err_msg = r_json.get("error") or "Model did not return JSON"
-                        raise RuntimeError(err_msg)
-            else:
-                # čistě textová větev
-                r_text = await self.client.get_completion(model, prompt)
-                if not r_text.get("success"):
-                    raise RuntimeError(r_text.get("error") or "Unknown API error")
-                raw = r_text.get("content") or ""
-                tokens_used = int(r_text.get("tokens_used", 0) or 0)
-                rt = float(r_text.get("response_time", 0.0) or 0.0)
-                parsed = await self._try_repair_json(raw)
-                if not parsed:
-                    raise RuntimeError("Model did not return JSON")
+    @pytest.mark.asyncio
+    async def test_metrics_tracking(self):
+        """Test that metrics are properly tracked"""
+        # Reset metrics
+        self.test_runner.metrics = {
+            "json_mode_success": 0,
+            "json_mode_repair": 0,
+            "text_mode_repair": 0,
+            "total_autofix": 0,
+            "total_tests": 0,
+            "cancelled_tests": 0
+        }
 
-            if parsed is None:
-                raise RuntimeError("Parsed JSON is None after repair.")
+        callback = AsyncMock()
 
-            # 3) Normalizace + validace
-            parsed["source_type"] = "pdf"
-            parsed["source_path"] = str(file_path)
-            for t in parsed.get("tracks", []):
-                t["side"] = normalize_side(t.get("side", "A"))
-                if "length_seconds" not in t or not isinstance(t["length_seconds"], int):
-                    raw_len = t.get("length") or t.get("duration") or ""
-                    t["length_seconds"] = parse_duration_to_seconds(str(raw_len))
-
-            album = AlbumData.model_validate(parsed)
-
-            result = TestResult(
-                file_path=file_path,
-                model=model,
-                success=True,
-                response=json.dumps(album.model_dump(), ensure_ascii=False, indent=2),
-                tokens_used=tokens_used,
-                response_time=rt,
-                json_result=album.model_dump(),
-                raw=raw,
-            )
-        except asyncio.CancelledError:
-            # nevoláme callback; tiché ukončení
-            return
-        except Exception as e:
-            result = TestResult(
-                file_path=file_path,
-                model=model,
-                success=False,
-                error=str(e),
+        # Test cancelled test
+        self.test_runner._cancel = True
+        with pytest.raises(asyncio.CancelledError):
+            await self.test_runner._run_single_test(
+                Path("test.pdf"), "model1", callback
             )
 
-        await on_result_callback(result)
+        metrics = self.test_runner.get_metrics()
+        assert metrics["total_tests"] == 1
+        assert metrics["cancelled_tests"] == 1
+
+    @pytest.mark.asyncio
+    async def test_json_repair_schema_validation(self):
+        """Test that JSON repair validates basic schema"""
+        # Test valid JSON with required fields
+        valid_json = '{"source_type": "pdf", "source_path": "/test.pdf", "tracks": []}'
+        result = await self.test_runner._try_repair_json(valid_json, "test")
+        assert result is not None
+        assert result["source_type"] == "pdf"
+
+        # Test invalid JSON missing required fields
+        invalid_json = '{"some_field": "value"}'
+        result = await self.test_runner._try_repair_json(invalid_json, "test")
+        assert result is None
+
+        # Test JSON with tracks not being a list
+        invalid_tracks = '{"source_type": "pdf", "source_path": "/test.pdf", "tracks": "not a list"}'
+        result = await self.test_runner._try_repair_json(invalid_tracks, "test")
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_field_normalization(self):
+        """Test that field normalization works correctly"""
+        # Test vinylCuttingSheets -> tracks normalization
+        vinyl_json = '{"source_type": "pdf", "source_path": "/test.pdf", "vinylCuttingSheets": [{"title": "Test", "side": "A", "position": 1, "length_seconds": 180}]}'
+        result = await self.test_runner._try_repair_json(vinyl_json, "test")
+        assert result is not None
+        assert "tracks" in result
+        assert "vinylCuttingSheets" not in result
+        assert len(result["tracks"]) == 1
+        assert result["tracks"][0]["title"] == "Test"
+
+        # Test songs -> tracks normalization
+        songs_json = '{"source_type": "pdf", "source_path": "/test.pdf", "songs": [{"title": "Song", "side": "B", "position": 1, "length_seconds": 200}]}'
+        result = await self.test_runner._try_repair_json(songs_json, "test")
+        assert result is not None
+        assert "tracks" in result
+        assert "songs" not in result
+        assert len(result["tracks"]) == 1
+        assert result["tracks"][0]["title"] == "Song"
+
+        # Test that normal tracks field is preserved
+        tracks_json = '{"source_type": "pdf", "source_path": "/test.pdf", "tracks": [{"title": "Track", "side": "A", "position": 1, "length_seconds": 150}]}'
+        result = await self.test_runner._try_repair_json(tracks_json, "test")
+        assert result is not None
+        assert "tracks" in result
+        assert len(result["tracks"]) == 1
+        assert result["tracks"][0]["title"] == "Track"
