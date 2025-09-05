@@ -1,16 +1,42 @@
 # src/test_runner.py
 from __future__ import annotations
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Callable, Awaitable
+from typing import List, Callable, Awaitable, Any, Dict, Optional
+import json
 
 from src.openrouter_client import OpenRouterClient
 from src.pdf_processor import PDFProcessor
+from src.parsers import parse_duration_to_seconds, normalize_side
+from src.models.vinyl_cutting_sheet_model import AlbumData
 
-# Configuration constants
-MAX_PROMPT_LENGTH = 4000  # Maximum characters to include in prompt
-DEFAULT_PROMPT_TEMPLATE = "Summarize the following text extracted from a PDF document in 3-5 bullet points:\n\n---\n{pdf_text}\n---"
+# Konfigurace
+MAX_PROMPT_LENGTH = 4000  # znaky
+
+DEFAULT_PROMPT_TEMPLATE = """Extrahuj z následujícího textu obsah vinyl cutting sheetu a vrať POUZE validní JSON podle tohoto schématu:
+{
+  "source_type": "pdf",
+  "source_path": "<plná cesta k PDF>",
+  "album_title": "string or null",
+  "tracks": [
+    {"title":"string","side":"A|B|C|D|E|F|G|H","position":1,"length_seconds":180}
+  ],
+  "side_lengths": {"A": "mm:SS", "B": "mm:SS"}
+}
+POKYNY:
+- Vracej JEN JSON (bez vysvětlení, bez komentářů).
+- Side normalizuj (např. "I/II"→"A/B", "1/2"→"A/B").
+- Pozice musí být 1..n bez duplicit pro každou stranu.
+- Pokud chybí délka, dej 0 do "length_seconds". NIKDY nevracej pole "length".
+- "source_path" nastav přesně na: {source_path}
+- Pokud v textu nic nenajdeš, vrať prázdné "tracks": []
+
+PDF TEXT:
+---
+{pdf_text}
+---
+"""
 
 @dataclass
 class TestResult:
@@ -21,6 +47,8 @@ class TestResult:
     tokens_used: int = 0
     response_time: float = 0.0
     error: str | None = None
+    json_result: dict | None = None
+    raw: str | None = None
 
 class TestRunner:
     def __init__(self, client: OpenRouterClient, pdf_processor: PDFProcessor, prompt_template: str | None = None):
@@ -33,14 +61,37 @@ class TestRunner:
         file_paths: List[Path],
         models: List[str],
         on_result_callback: Callable[[TestResult], Awaitable[None]],
+        concurrency: int = 3,
     ):
-        """Runs tests concurrently for all file/model combinations."""
+        """
+        Spustí testy konkurenčně s omezením souběhu.
+        """
+        sem = asyncio.Semaphore(concurrency)
+
+        async def bounded(task_coro):
+            async with sem:
+                return await task_coro
+
         tasks = []
         for file_path in file_paths:
             for model in models:
-                task = self._run_single_test(file_path, model, on_result_callback)
-                tasks.append(task)
+                tasks.append(bounded(self._run_single_test(file_path, model, on_result_callback)))
         await asyncio.gather(*tasks)
+
+    async def _try_repair_json(self, raw_text: Optional[str]) -> Optional[dict]:
+        """
+        Naivní oprava: vezme první {...} blok a zkusí ho parse.
+        """
+        if not raw_text:
+            return None
+        try:
+            start = raw_text.find("{")
+            end = raw_text.rfind("}")
+            if start != -1 and end != -1 and end > start:
+                return json.loads(raw_text[start : end + 1])
+        except Exception:
+            return None
+        return None
 
     async def _run_single_test(
         self,
@@ -48,32 +99,91 @@ class TestRunner:
         model: str,
         on_result_callback: Callable[[TestResult], Awaitable[None]],
     ):
-        """Performs a single test and invokes the callback with the result."""
         try:
-            # 1. Extract text from PDF
-            pdf_text = self.pdf_processor.extract_text(file_path)
+            # 1) PDF → text
+            pdf_text = self.pdf_processor.extract_text(file_path)  # zachováno z tvé verze
             if not pdf_text.strip():
                 raise ValueError(f"No text content extracted from {file_path.name}")
 
-            # 2. Create a prompt using template
             truncated_text = pdf_text[:MAX_PROMPT_LENGTH]
-            prompt = self.prompt_template.format(pdf_text=truncated_text)
-            # 3. Call the model
-            result_dict = await self.client.get_completion(model, prompt)
+            prompt = (self.prompt_template or DEFAULT_PROMPT_TEMPLATE).format(
+                pdf_text=truncated_text, source_path=str(file_path)
+            )
 
-            # 4. Create and send result
-            if result_dict.get("success"):
-                result = TestResult(
-                    file_path=file_path,
-                    model=model,
-                    success=True,
-                    response=result_dict.get("content"),
-                    tokens_used=result_dict.get("tokens_used", 0),
-                    response_time=result_dict.get("response_time", 0.0),
-                )
+            system = "You strictly output JSON only. No explanations. Domain: vinyl cutting sheets."
+
+            # 2) Primárně JSON režim; pokud klient nemá chat_json, padneme zpět na text
+            r_json: Optional[Dict[str, Any]] = None
+            if hasattr(self.client, "chat_json"):
+                r_json = await self.client.chat_json(model, system, prompt)
+
+            parsed: Optional[Dict[str, Any]] = None
+            raw: Optional[str] = None
+            tokens_used = 0
+            rt = 0.0
+
+            if r_json is not None:
+                raw = r_json.get("raw")
+                tokens_used = int(r_json.get("tokens_used", 0) or 0)
+                rt = float(r_json.get("response_time", 0.0) or 0.0)
+
+                if r_json.get("success"):
+                    parsed = r_json.get("json")  # type: ignore[assignment]
+                else:
+                    # zkus repair z raw
+                    parsed = await self._try_repair_json(raw)
+                    if not parsed:
+                        # fallback: stará metoda get_completion
+                        if hasattr(self.client, "get_completion"):
+                            r_text = await self.client.get_completion(model, prompt)
+                            if r_text.get("success"):
+                                raw2 = r_text.get("content") or ""
+                                repaired = await self._try_repair_json(raw2)
+                                if repaired:
+                                    parsed = repaired
+                                    raw = raw2
+                                    tokens_used = int(r_text.get("tokens_used", 0) or 0)
+                                    rt = float(r_text.get("response_time", 0.0) or 0.0)
+                    if not parsed:
+                        err_msg = r_json.get("error") or "Model did not return JSON"
+                        raise RuntimeError(err_msg)
             else:
-                raise RuntimeError(result_dict.get("error", "Unknown API error"))
+                # čistě textová větev (zpětná kompatibilita)
+                r_text = await self.client.get_completion(model, prompt)
+                if not r_text.get("success"):
+                    raise RuntimeError(r_text.get("error") or "Unknown API error")
+                raw = r_text.get("content") or ""
+                tokens_used = int(r_text.get("tokens_used", 0) or 0)
+                rt = float(r_text.get("response_time", 0.0) or 0.0)
+                parsed = await self._try_repair_json(raw)
+                if not parsed:
+                    raise RuntimeError("Model did not return JSON")
 
+            # 3) Last-mile normalizace + Pydantic validace
+            # (Pylance: parsed je nyní prokazatelně dict)
+            if parsed is None:
+                raise RuntimeError("Parsed JSON is None after repair.")
+
+            parsed["source_type"] = "pdf"
+            parsed["source_path"] = str(file_path)
+            for t in parsed.get("tracks", []):
+                t["side"] = normalize_side(t.get("side", "A"))
+                if "length_seconds" not in t or not isinstance(t["length_seconds"], int):
+                    raw_len = t.get("length") or t.get("duration") or ""
+                    t["length_seconds"] = parse_duration_to_seconds(str(raw_len))
+
+            album = AlbumData.model_validate(parsed)
+
+            result = TestResult(
+                file_path=file_path,
+                model=model,
+                success=True,
+                response=json.dumps(album.model_dump(), ensure_ascii=False, indent=2),
+                tokens_used=tokens_used,
+                response_time=rt,
+                json_result=album.model_dump(),
+                raw=raw,
+            )
         except Exception as e:
             result = TestResult(
                 file_path=file_path,
@@ -81,5 +191,5 @@ class TestRunner:
                 success=False,
                 error=str(e),
             )
-        
+
         await on_result_callback(result)

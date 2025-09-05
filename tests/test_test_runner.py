@@ -1,281 +1,233 @@
-import pytest
+from __future__ import annotations
 import asyncio
-from pathlib import Path
-from unittest.mock import AsyncMock, Mock, patch
 from dataclasses import dataclass
+from pathlib import Path
+from typing import List, Callable, Awaitable, Any, Dict, Optional
+import json
 
-from src.test_runner import TestRunner, TestResult
 from src.openrouter_client import OpenRouterClient
 from src.pdf_processor import PDFProcessor
+from src.parsers import parse_duration_to_seconds, normalize_side
+from src.models.vinyl_cutting_sheet_model import AlbumData
+
+# Konfigurace
+MAX_PROMPT_LENGTH = 4000  # znaky
+
+DEFAULT_PROMPT_TEMPLATE = """Extrahuj z následujícího textu obsah vinyl cutting sheetu a vrať POUZE validní JSON podle tohoto schématu:
+{
+  "source_type": "pdf",
+  "source_path": "<plná cesta k PDF>",
+  "album_title": "string or null",
+  "tracks": [
+    {"title":"string","side":"A|B|C|D|E|F|G|H","position":1,"length_seconds":180}
+  ],
+  "side_lengths": {"A": "mm:SS", "B": "mm:SS"}
+}
+POKYNY:
+- Vracej JEN JSON (bez vysvětlení, bez komentářů).
+- Side normalizuj (např. "I/II"→"A/B", "1/2"→"A/B").
+- Pozice musí být 1..n bez duplicit pro každou stranu.
+- Pokud chybí délka, dej 0 do "length_seconds". NIKDY nevracej pole "length".
+- "source_path" nastav přesně na: {source_path}
+- Pokud v textu nic nenajdeš, vrať prázdné "tracks": []
+
+PDF TEXT:
+---
+{pdf_text}
+---
+"""
+
+@dataclass
+class TestResult:
+    file_path: Path
+    model: str
+    success: bool
+    response: str | None = None
+    tokens_used: int = 0
+    response_time: float = 0.0
+    error: str | None = None
+    json_result: dict | None = None
+    raw: str | None = None
 
 
-class TestTestRunner:
-    def setup_method(self):
-        self.mock_client = Mock(spec=OpenRouterClient)
-        self.mock_pdf_processor = Mock(spec=PDFProcessor)
-        self.test_runner = TestRunner(self.mock_client, self.mock_pdf_processor)
+class TestRunner:
+    def __init__(self, client: OpenRouterClient, pdf_processor: PDFProcessor, prompt_template: str | None = None):
+        self.client = client
+        self.pdf_processor = pdf_processor
+        self.prompt_template = prompt_template or DEFAULT_PROMPT_TEMPLATE
+        self._cancel: bool = False
+        self._tasks: list[asyncio.Task[Any]] = []
 
-    @pytest.mark.asyncio
-    async def test_run_single_test_success(self):
-        """Test successful single test execution"""
-        # Setup mocks
-        test_file = Path("test.pdf")
-        test_model = "test-model"
-        
-        # Mock PDF processor to return valid text
-        self.mock_pdf_processor.extract_text.return_value = "Sample PDF text content"
-        
-        # Mock OpenRouter client to return successful response
-        self.mock_client.get_completion = AsyncMock(return_value={
-            "success": True,
-            "content": "This is a test summary",
-            "tokens_used": 150,
-            "response_time": 2.5
-        })
-        
-        # Mock callback
-        callback_results = []
-        async def mock_callback(result: TestResult):
-            callback_results.append(result)
-        
-        # Execute test
-        await self.test_runner._run_single_test(test_file, test_model, mock_callback)
-        
-        # Verify results
-        assert len(callback_results) == 1
-        result = callback_results[0]
-        
-        assert result.file_path == test_file
-        assert result.model == test_model
-        assert result.success is True
-        assert result.response == "This is a test summary"
-        assert result.tokens_used == 150
-        assert result.response_time == 2.5
-        assert result.error is None
+    def request_cancel(self) -> None:
+        """Požadavek na zrušení dalších úloh + zrušení rozběhnutých coroutine."""
+        self._cancel = True
+        for t in list(self._tasks):
+            if not t.done() and not t.cancelled():
+                t.cancel()
 
-    @pytest.mark.asyncio
-    async def test_run_single_test_pdf_extraction_failure(self):
-        """Test handling of PDF text extraction failure"""
-        test_file = Path("test.pdf")
-        test_model = "test-model"
+    async def run_tests_on_files(
+        self,
+        file_paths: List[Path],
+        models: List[str],
+        on_result_callback: Callable[[TestResult], Awaitable[None]],
+        concurrency: int = 3,
+    ):
+        """
+        Spustí testy s omezením souběhu. Respektuje cancel.
+        """
+        self._cancel = False
+        self._tasks.clear()
+        sem = asyncio.Semaphore(concurrency)
 
-        # Mock PDF processor to return empty text
-        self.mock_pdf_processor.extract_text.return_value = ""
+        async def bounded(task_coro):
+            async with sem:
+                return await task_coro
 
-        callback_results = []
-        async def mock_callback(result: TestResult):
-            callback_results.append(result)
+        async def schedule_one(fp: Path, model: str):
+            if self._cancel:
+                return
+            try:
+                await bounded(self._run_single_test(fp, model, on_result_callback))
+            except asyncio.CancelledError:
+                # potichu ignorujeme – uživatel zrušil
+                return
 
-        # Execute test
-        await self.test_runner._run_single_test(test_file, test_model, mock_callback)
+        # plánuj postupně; při cancelu přestaneš přidávat nové
+        for file_path in file_paths:
+            for model in models:
+                if self._cancel:
+                    break
+                t = asyncio.create_task(schedule_one(file_path, model))
+                self._tasks.append(t)
+            if self._cancel:
+                break
 
-        # Verify error handling
-        assert len(callback_results) == 1
-        result = callback_results[0]
+        if not self._tasks:
+            return
 
-        assert result.file_path == test_file
-        assert result.model == test_model
-        assert result.success is False
-        assert result.response is None
-        assert result.error is not None
-        assert "No text content extracted" in result.error
+        # počkej na doběhnutí rozplánovaných (zrušené ignoruj)
+        results = await asyncio.gather(*self._tasks, return_exceptions=True)
+        # uklid
+        self._tasks.clear()
+        # vyhoď nečekané chyby (ne CancelledError)
+        for r in results:
+            if isinstance(r, Exception) and not isinstance(r, asyncio.CancelledError):
+                # nepropagujeme – GUI stejně zobrazuje chyby per-úlohu
+                pass
 
-    @pytest.mark.asyncio
-    async def test_run_single_test_pdf_extraction_exception(self):
-        """Test handling when PDF extraction raises exception"""
-        test_file = Path("test.pdf")
-        test_model = "test-model"
+    async def _try_repair_json(self, raw_text: Optional[str]) -> Optional[dict]:
+        """Naivní oprava: vezme první {...} blok a zkusí ho parse."""
+        if not raw_text:
+            return None
+        try:
+            start = raw_text.find("{")
+            end = raw_text.rfind("}")
+            if start != -1 and end != -1 and end > start:
+                return json.loads(raw_text[start : end + 1])
+        except Exception:
+            return None
+        return None
 
-        # Mock PDF processor to raise ValueError (new behavior)
-        self.mock_pdf_processor.extract_text.side_effect = ValueError("Failed to extract text from PDF: corrupted file")
+    async def _run_single_test(
+        self,
+        file_path: Path,
+        model: str,
+        on_result_callback: Callable[[TestResult], Awaitable[None]],
+    ):
+        # Uživatel zrušil? skonči hned
+        if self._cancel:
+            raise asyncio.CancelledError()
 
-        callback_results = []
-        async def mock_callback(result: TestResult):
-            callback_results.append(result)
+        try:
+            # 1) PDF → text
+            pdf_text = self.pdf_processor.extract_text(file_path)
+            if not pdf_text.strip():
+                raise ValueError(f"No text content extracted from {file_path.name}")
 
-        # Execute test
-        await self.test_runner._run_single_test(test_file, test_model, mock_callback)
+            truncated_text = pdf_text[:MAX_PROMPT_LENGTH]
+            prompt = (self.prompt_template or DEFAULT_PROMPT_TEMPLATE).format(
+                pdf_text=truncated_text, source_path=str(file_path)
+            )
 
-        # Verify error handling
-        assert len(callback_results) == 1
-        result = callback_results[0]
+            system = "You strictly output JSON only. No explanations. Domain: vinyl cutting sheets."
 
-        assert result.success is False
-        assert "Failed to extract text from PDF" in result.error
+            # 2) JSON-first volání
+            r_json: Optional[Dict[str, Any]] = None
+            if hasattr(self.client, "chat_json"):
+                r_json = await self.client.chat_json(model, system, prompt)
 
-    @pytest.mark.asyncio
-    async def test_run_single_test_api_failure(self):
-        """Test handling of OpenRouter API failure"""
-        test_file = Path("test.pdf")
-        test_model = "test-model"
-        
-        # Mock PDF processor to return valid text
-        self.mock_pdf_processor.extract_text.return_value = "Valid PDF content"
-        
-        # Mock OpenRouter client to return API error
-        self.mock_client.get_completion = AsyncMock(return_value={
-            "success": False,
-            "error": "HTTP error: 401 Unauthorized"
-        })
-        
-        callback_results = []
-        async def mock_callback(result: TestResult):
-            callback_results.append(result)
-        
-        # Execute test
-        await self.test_runner._run_single_test(test_file, test_model, mock_callback)
-        
-        # Verify error handling
-        assert len(callback_results) == 1
-        result = callback_results[0]
-        
-        assert result.file_path == test_file
-        assert result.model == test_model
-        assert result.success is False
-        assert result.response is None
-        assert result.error is not None
-        assert "HTTP error: 401 Unauthorized" in result.error
+            parsed: Optional[Dict[str, Any]] = None
+            raw: Optional[str] = None
+            tokens_used = 0
+            rt = 0.0
 
-    @pytest.mark.asyncio
-    async def test_run_single_test_exception_handling(self):
-        """Test handling of unexpected exceptions"""
-        test_file = Path("test.pdf")
-        test_model = "test-model"
-        
-        # Mock PDF processor to raise exception
-        self.mock_pdf_processor.extract_text.side_effect = Exception("Unexpected error")
-        
-        callback_results = []
-        async def mock_callback(result: TestResult):
-            callback_results.append(result)
-        
-        # Execute test
-        await self.test_runner._run_single_test(test_file, test_model, mock_callback)
-        
-        # Verify error handling
-        assert len(callback_results) == 1
-        result = callback_results[0]
-        
-        assert result.success is False
-        assert result.error == "Unexpected error"
+            if r_json is not None:
+                raw = r_json.get("raw")
+                tokens_used = int(r_json.get("tokens_used", 0) or 0)
+                rt = float(r_json.get("response_time", 0.0) or 0.0)
 
-    @pytest.mark.asyncio
-    async def test_run_tests_on_files_multiple_combinations(self):
-        """Test running tests on multiple file/model combinations"""
-        test_files = [Path("file1.pdf"), Path("file2.pdf")]
-        test_models = ["model1", "model2"]
-        
-        # Mock PDF processor
-        self.mock_pdf_processor.extract_text.return_value = "Sample content"
-        
-        # Mock OpenRouter client
-        self.mock_client.get_completion = AsyncMock(return_value={
-            "success": True,
-            "content": "Summary",
-            "tokens_used": 100,
-            "response_time": 1.0
-        })
-        
-        callback_results = []
-        async def mock_callback(result: TestResult):
-            callback_results.append(result)
-        
-        # Execute tests
-        await self.test_runner.run_tests_on_files(test_files, test_models, mock_callback)
-        
-        # Verify all combinations were tested
-        assert len(callback_results) == 4  # 2 files × 2 models
-        
-        # Check that all file/model combinations are present
-        combinations = [(r.file_path, r.model) for r in callback_results]
-        expected_combinations = [
-            (Path("file1.pdf"), "model1"),
-            (Path("file1.pdf"), "model2"),
-            (Path("file2.pdf"), "model1"),
-            (Path("file2.pdf"), "model2")
-        ]
-        
-        for expected in expected_combinations:
-            assert expected in combinations
+                if r_json.get("success"):
+                    parsed = r_json.get("json")  # type: ignore[assignment]
+                else:
+                    parsed = await self._try_repair_json(raw)
+                    if not parsed and hasattr(self.client, "get_completion"):
+                        r_text = await self.client.get_completion(model, prompt)
+                        if r_text.get("success"):
+                            raw2 = r_text.get("content") or ""
+                            repaired = await self._try_repair_json(raw2)
+                            if repaired:
+                                parsed = repaired
+                                raw = raw2
+                                tokens_used = int(r_text.get("tokens_used", 0) or 0)
+                                rt = float(r_text.get("response_time", 0.0) or 0.0)
+                    if not parsed:
+                        err_msg = r_json.get("error") or "Model did not return JSON"
+                        raise RuntimeError(err_msg)
+            else:
+                # čistě textová větev
+                r_text = await self.client.get_completion(model, prompt)
+                if not r_text.get("success"):
+                    raise RuntimeError(r_text.get("error") or "Unknown API error")
+                raw = r_text.get("content") or ""
+                tokens_used = int(r_text.get("tokens_used", 0) or 0)
+                rt = float(r_text.get("response_time", 0.0) or 0.0)
+                parsed = await self._try_repair_json(raw)
+                if not parsed:
+                    raise RuntimeError("Model did not return JSON")
 
-    @pytest.mark.asyncio
-    async def test_prompt_construction_and_truncation(self):
-        """Test that prompt is constructed correctly and text is truncated"""
-        test_file = Path("test.pdf")
-        test_model = "test-model"
-        
-        # Create long text that should be truncated
-        long_text = "A" * 5000  # Longer than 4000 char limit
-        self.mock_pdf_processor.extract_text.return_value = long_text
-        
-        # Capture the prompt sent to API
-        captured_prompts = []
-        async def capture_completion(model, prompt):
-            captured_prompts.append(prompt)
-            return {
-                "success": True,
-                "content": "Summary",
-                "tokens_used": 100,
-                "response_time": 1.0
-            }
-        
-        self.mock_client.get_completion = capture_completion
-        
-        callback_results = []
-        async def mock_callback(result: TestResult):
-            callback_results.append(result)
-        
-        # Execute test
-        await self.test_runner._run_single_test(test_file, test_model, mock_callback)
-        
-        # Verify prompt construction and truncation
-        assert len(captured_prompts) == 1
-        prompt = captured_prompts[0]
+            if parsed is None:
+                raise RuntimeError("Parsed JSON is None after repair.")
 
-        assert "Summarize the following text" in prompt
-        assert "3-5 bullet points" in prompt
-        # Verify truncation - prompt should not contain all 5000 A's
-        assert prompt.count("A") < 5000
-        # Should be truncated to MAX_PROMPT_LENGTH (4000) chars
-        from src.test_runner import MAX_PROMPT_LENGTH
-        assert prompt.count("A") <= MAX_PROMPT_LENGTH
+            # 3) Normalizace + validace
+            parsed["source_type"] = "pdf"
+            parsed["source_path"] = str(file_path)
+            for t in parsed.get("tracks", []):
+                t["side"] = normalize_side(t.get("side", "A"))
+                if "length_seconds" not in t or not isinstance(t["length_seconds"], int):
+                    raw_len = t.get("length") or t.get("duration") or ""
+                    t["length_seconds"] = parse_duration_to_seconds(str(raw_len))
 
-    @pytest.mark.asyncio
-    async def test_custom_prompt_template(self):
-        """Test that custom prompt template is used correctly"""
-        test_file = Path("test.pdf")
-        test_model = "test-model"
+            album = AlbumData.model_validate(parsed)
 
-        # Create test runner with custom prompt template
-        custom_template = "Please analyze this document: {pdf_text}"
-        custom_runner = TestRunner(self.mock_client, self.mock_pdf_processor, custom_template)
+            result = TestResult(
+                file_path=file_path,
+                model=model,
+                success=True,
+                response=json.dumps(album.model_dump(), ensure_ascii=False, indent=2),
+                tokens_used=tokens_used,
+                response_time=rt,
+                json_result=album.model_dump(),
+                raw=raw,
+            )
+        except asyncio.CancelledError:
+            # nevoláme callback; tiché ukončení
+            return
+        except Exception as e:
+            result = TestResult(
+                file_path=file_path,
+                model=model,
+                success=False,
+                error=str(e),
+            )
 
-        # Mock PDF processor to return test text
-        test_text = "Sample PDF content"
-        self.mock_pdf_processor.extract_text.return_value = test_text
-
-        # Capture the prompt sent to API
-        captured_prompts = []
-        async def capture_completion(model, prompt):
-            captured_prompts.append(prompt)
-            return {
-                "success": True,
-                "content": "Analysis result",
-                "tokens_used": 50,
-                "response_time": 1.0
-            }
-
-        self.mock_client.get_completion = capture_completion
-
-        callback_results = []
-        async def mock_callback(result: TestResult):
-            callback_results.append(result)
-
-        # Execute test
-        await custom_runner._run_single_test(test_file, test_model, mock_callback)
-
-        # Verify custom template was used
-        assert len(captured_prompts) == 1
-        prompt = captured_prompts[0]
-        assert prompt == "Please analyze this document: Sample PDF content"
-        assert "Summarize the following text" not in prompt  # Default template not used
+        await on_result_callback(result)

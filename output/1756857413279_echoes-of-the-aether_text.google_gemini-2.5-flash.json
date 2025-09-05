@@ -1,0 +1,209 @@
+{
+  "source_type": "pdf",
+  "source_path": "C:\\Users\\marti\\Desktop\\pdf_tester_gui\\1756857413279_echoes-of-the-aether_text.pdf",
+  "album_title": null,
+  "tracks": [
+    {
+      "title": "Stardust Serenade",
+      "side": "A",
+      "position": 1,
+      "length_seconds": 280,
+      "length": "04:40"
+    },
+    {
+      "title": "Cosmic Bloom",
+      "side": "A",
+      "position": 2,
+      "length_seconds": 250,
+      "length": "04:10"
+    },
+    {
+      "title": "Nebula Whispers",
+      "side": "A",
+      "position": 3,
+      "length_seconds": 210,
+      "length": "03:30"
+    },
+    {
+      "title": "Solar Flares",
+      "side": "A",
+      "position": 4,
+      "length_seconds": 290,
+      "length": "04:50"
+    },
+    {
+      "title": "Interstellar Glide",
+      "side": "A",
+      "position": 5,
+      "length_seconds": 230,
+      "length": "03:50"
+    },
+    {
+      "title": "Quantum Waves",
+      "side": "B",
+      "position": 1,
+      "length_seconds": 260,
+      "length": "04:20"
+    },
+    {
+      "title": "Drifting Through Fields",
+      "side": "B",
+      "position": 2,
+      "length_seconds": 200,
+      "length": "03:20"
+    },
+    {
+      "title": "Event Horizon Blues",
+      "side": "B",
+      "position": 3,
+      "length_seconds": 275,
+      "length": "04:35"
+    },
+    {
+      "title": "Singularity Groove",
+      "side": "B",
+      "position": 4,
+      "length_seconds": 190,
+      "length": "03:10"
+    },
+    {
+      "title": "Astral Projection",
+      "side": "B",
+      "position": 5,
+      "length_seconds": 240,
+      "length": "04:00"
+    },
+    {
+      "title": "Void Meditation",
+      "side": "B",
+      "position": 6,
+      "length_seconds": 220,
+      "length": "03:40"
+    },
+    {
+      "title": "Spectral Reverie",
+      "side": "C",
+      "position": 1,
+      "length_seconds": 295,
+      "length": "04:55"
+    },
+    {
+      "title": "Harmonic Convergence",
+      "side": "C",
+      "position": 2,
+      "length_seconds": 215,
+      "length": "03:35"
+    },
+    {
+      "title": "Echo Chamber Dreams",
+      "side": "C",
+      "position": 3,
+      "length_seconds": 180,
+      "length": "03:00"
+    },
+    {
+      "title": "Galactic Lullaby",
+      "side": "C",
+      "position": 4,
+      "length_seconds": 265,
+      "length": "04:25"
+    },
+    {
+      "title": "Sub-Atomic Shuffle",
+      "side": "D",
+      "position": 1,
+      "length_seconds": 170,
+      "length": "02:50"
+    },
+    {
+      "title": "Celestial Dust",
+      "side": "D",
+      "position": 2,
+      "length_seconds": 220,
+      "length": "03:40"
+    },
+    {
+      "title": "Deep Space Dive",
+      "side": "D",
+      "position": 3,
+      "length_seconds": 280,
+      "length": "04:40"
+    },
+    {
+      "title": "Wormhole Wanderer",
+      "side": "D",
+      "position": 4,
+      "length_seconds": 195,
+      "length": "03:15"
+    },
+    {
+      "title": "Pulsar Pulse",
+      "side": "D",
+      "position": 5,
+      "length_seconds": 255,
+      "length": "04:15"
+    },
+    {
+      "title": "Infinite Expanse",
+      "side": "D",
+      "position": 6,
+      "length_seconds": 205,
+      "length": "03:25"
+    },
+    {
+      "title": "Beyond the Veil",
+      "side": "D",
+      "position": 7,
+      "length_seconds": 270,
+      "length": "04:30"
+    },
+    {
+      "title": "Chronos Tapestry",
+      "side": "E",
+      "position": 1,
+      "length_seconds": 245,
+      "length": "04:05"
+    },
+    {
+      "title": "Temporal Drift",
+      "side": "E",
+      "position": 2,
+      "length_seconds": 200,
+      "length": "03:20"
+    },
+    {
+      "title": "Momentum Echoes",
+      "side": "E",
+      "position": 3,
+      "length_seconds": 270,
+      "length": "04:30"
+    },
+    {
+      "title": "Ethereal Glow",
+      "side": "E",
+      "position": 4,
+      "length_seconds": 190,
+      "length": "03:10"
+    },
+    {
+      "title": "Starlight Sonata",
+      "side": "E",
+      "position": 5,
+      "length_seconds": 230,
+      "length": "03:50"
+    }
+  ],
+  "side_lengths": {
+    "A": "21:00",
+    "B": "23:05",
+    "C": "15:55",
+    "D": "26:35",
+    "E": "18:55",
+    "F": null,
+    "G": null,
+    "H": null
+  },
+  "needs_review": false,
+  "inference_notes": [],
+  "source_sha256": null
+}
